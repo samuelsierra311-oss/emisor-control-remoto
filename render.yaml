@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: emisor-control-remoto
+    runtime: python
+    rootDir: servidor_emisor
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -k gthread -w 1 --threads 100 -b 0.0.0.0:$PORT server:app
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: SECRET_TOKEN
+        generateValue: true
+      - key: GEMINI_API_KEY_1
+        value: API_KEY_1_POR_DEFECTO
+      - key: GEMINI_API_KEY_2
+        value: API_KEY_2_POR_DEFECTO
+      - key: GEMINI_API_KEY_3
+        value: API_KEY_3_POR_DEFECTO
+      - key: GEMINI_API_KEY_4
+        value: API_KEY_4_POR_DEFECTO
+      - key: GEMINI_API_KEY_5
+        value: API_KEY_5_POR_DEFECTO
