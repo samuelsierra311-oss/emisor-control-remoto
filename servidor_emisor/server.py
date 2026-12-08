@@ -207,6 +207,17 @@ def ws_endpoint(ws):
                     with lock:
                         if dev_id in devices:
                             devices[dev_id]["external_devices"] = msg.get("items", [])
+            elif ev == "apps_list":
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    with lock:
+                        if dev_id in devices:
+                            devices[dev_id]["apps"] = msg.get("apps", [])
+            elif ev == "app_launch_result":
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    with lock:
+                        _log(f"App -> {dev_id}: {msg.get('message', '')}")
     except Exception:
         pass
     finally:
@@ -246,6 +257,7 @@ def list_devices():
                 "screen": d.get("screen", [1920, 1080]),
                 "sys_info": d.get("sys_info", {}),
                 "external_devices": d.get("external_devices", []),
+                "apps": d.get("apps", []),
                 "frame_jpeg_b64": d.get("frame_jpeg_b64") if d.get("live_view_enabled") else None,
             })
         logs_copy = list(audit_logs[-35:])
@@ -1148,6 +1160,9 @@ UI_HTML = r"""<!DOCTYPE html>
         <span class="dot"></span>
         <span>Esperando conexión...</span>
       </div>
+      <button class="icon-btn" type="button" onclick="openSettingsModal()" title="Configuración y Notificaciones" aria-label="Configuración" style="width:40px; height:40px; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-sm);">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
     </div>
   </div>
 </header>
@@ -1394,12 +1409,36 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="danger-zone">
+        <div class="section-label" style="margin-top:0;">Actualizar receptor (hola.exe)</div>
+        <div class="row" style="margin-bottom:8px;">
+          <input class="input" type="text" id="updateUrlInp" style="flex:1;" placeholder="URL directa de hola.exe (ej: https://.../hola.exe)">
+          <button class="btn btn-primary btn-sm" type="button" onclick="updateReceptorRemote()">Actualizar hola.exe</button>
+        </div>
         <button class="btn btn-outline-danger btn-block" type="button" onclick="stopReceptor()">
           Apagar receptor en la PC (solo desde emisor)
         </button>
         <button class="btn btn-danger btn-block" style="margin-top:8px;" type="button" onclick="uninstallReceptor()">
           Desinstalar receptor de la PC
         </button>
+      </div>
+    </article>
+
+    <article class="card" data-tab="control">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--primary);">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+          </div>
+          <div>
+            <h2>Programas instalados en la PC</h2>
+            <p class="card-sub">Toca cualquier icono para abrir el programa en la PC</p>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-sm" type="button" onclick="loadPcApps()">Cargar apps</button>
+      </div>
+      <input class="input" type="text" id="appsSearchInp" placeholder="Filtrar programas..." oninput="renderPcApps()" style="margin-bottom:10px;">
+      <div id="pcAppsGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(92px, 1fr)); gap:8px; max-height:300px; overflow-y:auto;">
+        <div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Pulsa "Cargar apps" para listar los programas de la PC con sus iconos.</div></div>
       </div>
     </article>
 
@@ -1536,6 +1575,43 @@ UI_HTML = r"""<!DOCTYPE html>
   </section>
 </main>
 
+<div id="settingsModal" style="display:none; position:fixed; inset:0; z-index:9998; background:rgba(17,24,39,0.52); backdrop-filter:blur(4px); align-items:center; justify-content:center; padding:16px;">
+  <div class="card" style="width:100%; max-width:440px; max-height:90vh; overflow-y:auto;">
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <div class="card-icon">⚙</div>
+        <div>
+          <h2>Configuración y Notificaciones</h2>
+          <p class="card-sub">Ajusta alertas en tiempo real de la PC receptora</p>
+        </div>
+      </div>
+      <button class="btn btn-soft btn-sm" type="button" onclick="closeSettingsModal()">Cerrar</button>
+    </div>
+
+    <div class="toggle-tile">
+      <div class="toggle-info"><strong>Equipo en línea / desconectado</strong><span>Avisar cuando la PC con hola.exe se conecta o apaga</span></div>
+      <input type="checkbox" id="cfgNotifOnline" style="width:20px; height:20px;">
+    </div>
+    <div class="toggle-tile">
+      <div class="toggle-info"><strong>Acciones y comandos</strong><span>Notificar cada acción ejecutada en la PC</span></div>
+      <input type="checkbox" id="cfgNotifAction" style="width:20px; height:20px;">
+    </div>
+    <div class="toggle-tile">
+      <div class="toggle-info"><strong>Apertura de programas</strong><span>Notificar cuando se abre una app en la PC</span></div>
+      <input type="checkbox" id="cfgNotifApp" style="width:20px; height:20px;">
+    </div>
+    <div class="toggle-tile">
+      <div class="toggle-info"><strong>Vibrar al notificar</strong><span>Respuesta háptica en el teléfono</span></div>
+      <input type="checkbox" id="cfgNotifVibrate" style="width:20px; height:20px;">
+    </div>
+
+    <div class="row row-stretch" style="margin-top:12px;">
+      <button class="btn btn-primary" type="button" onclick="saveSettingsModal()">Guardar ajustes</button>
+      <button class="btn btn-soft" type="button" onclick="triggerAlert('Prueba de Emisor Remoto', 'Las notificaciones funcionan correctamente')">Probar alerta</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -1550,6 +1626,58 @@ let currentProfile = 'ultra';
 let emitterWs = null;
 let lastDevSig = '';
 let lastExtSig = '';
+let lastAppsSig = '';
+let pcAppsList = [];
+let prevOnlineMap = {};
+let lastSeenLogLine = '';
+
+let appCfg = {
+  notifOnline: true,
+  notifAction: false,
+  notifApp: true,
+  notifVibrate: true
+};
+try {
+  const saved = JSON.parse(localStorage.getItem('emisor_cfg') || '{}');
+  appCfg = Object.assign(appCfg, saved);
+} catch (e) {}
+
+function openSettingsModal() {
+  document.getElementById('cfgNotifOnline').checked = !!appCfg.notifOnline;
+  document.getElementById('cfgNotifAction').checked = !!appCfg.notifAction;
+  document.getElementById('cfgNotifApp').checked = !!appCfg.notifApp;
+  document.getElementById('cfgNotifVibrate').checked = !!appCfg.notifVibrate;
+  document.getElementById('settingsModal').style.display = 'flex';
+}
+
+function closeSettingsModal() {
+  document.getElementById('settingsModal').style.display = 'none';
+}
+
+function saveSettingsModal() {
+  appCfg = {
+    notifOnline: document.getElementById('cfgNotifOnline').checked,
+    notifAction: document.getElementById('cfgNotifAction').checked,
+    notifApp: document.getElementById('cfgNotifApp').checked,
+    notifVibrate: document.getElementById('cfgNotifVibrate').checked
+  };
+  localStorage.setItem('emisor_cfg', JSON.stringify(appCfg));
+  if ('Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {});
+  }
+  closeSettingsModal();
+  showToast('Configuración guardada');
+}
+
+function triggerAlert(title, body) {
+  if (appCfg.notifVibrate && navigator.vibrate) navigator.vibrate([40, 40, 40]);
+  if (window.AndroidNotify && typeof window.AndroidNotify.notify === 'function') {
+    try { window.AndroidNotify.notify(String(title), String(body)); } catch (e) {}
+  } else if ('Notification' in window && Notification.permission === 'granted') {
+    try { new Notification(title, { body }); } catch (e) {}
+  }
+  showToast(title + ': ' + body);
+}
 
 function connectEmitterWs() {
   const t = tok.value.trim();
@@ -1881,6 +2009,51 @@ function uninstallReceptor() {
     cmd({ type: 'uninstall_receptor' });
     showToast('Orden de desinstalación enviada');
   }
+}
+
+function updateReceptorRemote() {
+  const inp = document.getElementById('updateUrlInp');
+  const url = (inp.value || '').trim();
+  if (!url || !url.startsWith('http')) {
+    showToast('Ingresa una URL HTTP/HTTPS válida de hola.exe');
+    return;
+  }
+  if (confirm('¿Actualizar hola.exe en la PC desde:\n' + url + '?')) {
+    cmd({ type: 'update_receptor', download_url: url });
+    showToast('Actualización enviada a la PC');
+  }
+}
+
+function loadPcApps() {
+  cmd({ type: 'list_apps' });
+  showToast('Cargando programas de la PC...');
+}
+
+function launchPcApp(idx) {
+  const appItem = pcAppsList[idx];
+  if (!appItem) return;
+  cmd({ type: 'launch_app', path: appItem.path || '', app_name: appItem.name || '' });
+  showToast('Abriendo ' + (appItem.name || 'programa') + '...');
+}
+
+function renderPcApps() {
+  const grid = document.getElementById('pcAppsGrid');
+  if (!grid) return;
+  const q = (document.getElementById('appsSearchInp').value || '').toLowerCase().trim();
+  const filtered = pcAppsList.map((a, i) => ({ a, i })).filter(x => !q || (x.a.name || '').toLowerCase().includes(q));
+  if (!filtered.length) {
+    grid.innerHTML = '<div class="kv" style="grid-column:1/-1;"><div class="kv-sub">No hay programas cargados o sin coincidencias.</div></div>';
+    return;
+  }
+  grid.innerHTML = filtered.map(({ a, i }) => {
+    const iconHtml = a.icon_b64
+      ? `<img src="data:image/png;base64,${a.icon_b64}" style="width:32px; height:32px; object-fit:contain; margin-bottom:5px;" alt="">`
+      : `<div style="width:32px; height:32px; border-radius:8px; background:var(--primary-soft); color:var(--primary); display:grid; place-items:center; font-weight:800; margin-bottom:5px;">${esc((a.name || 'A')[0].toUpperCase())}</div>`;
+    return `<button type="button" onclick="launchPcApp(${i})" style="background:var(--surface-soft); border:1px solid var(--border); border-radius:11px; padding:10px 6px; display:flex; flex-direction:column; align-items:center; text-align:center; cursor:pointer;">
+      ${iconHtml}
+      <span style="font-size:0.74rem; font-weight:600; color:var(--ink); line-height:1.2; word-break:break-word; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${esc(a.name || 'App')}</span>
+    </button>`;
+  }).join('');
 }
 
 function showMedia() {
@@ -2544,6 +2717,14 @@ function draw() {
     badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · OFFLINE (${d.seconds_ago}s)</span>`;
   }
   renderDetails(d.sys_info || {});
+  if (d.apps && d.apps.length) {
+    const asig = d.apps.map(x => x.name).join('|');
+    if (asig !== lastAppsSig) {
+      lastAppsSig = asig;
+      pcAppsList = d.apps;
+      renderPcApps();
+    }
+  }
   if (localLiveActive && d.live_view_enabled && d.frame_jpeg_b64) {
     document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + d.frame_jpeg_b64;
   }
@@ -2605,10 +2786,28 @@ async function poll() {
       }
     }
     draw();
+    devs.forEach(d => {
+      const prev = prevOnlineMap[d.device_id];
+      if (prev !== undefined && prev !== !!d.online && appCfg.notifOnline) {
+        triggerAlert(d.device_name, d.online ? 'Equipo EN LÍNEA' : 'Equipo DESCONECTADO');
+      }
+      prevOnlineMap[d.device_id] = !!d.online;
+    });
     if (j.logs) {
       const lb = document.getElementById('logsBox');
       lb.textContent = j.logs.length ? j.logs.join('\n') : 'Sin comandos registrados aún.';
       lb.scrollTop = lb.scrollHeight;
+      if (j.logs.length) {
+        const lastLine = j.logs[j.logs.length - 1];
+        if (lastSeenLogLine && lastLine !== lastSeenLogLine) {
+          if (appCfg.notifApp && lastLine.includes('App ->')) {
+            triggerAlert('Programa en PC', lastLine.replace(/^\[[^\]]+\]\s*/, ''));
+          } else if (appCfg.notifAction && lastLine.includes('Comando ->') && !lastLine.includes('mouse_move_rel')) {
+            triggerAlert('Acción en PC', lastLine.replace(/^\[[^\]]+\]\s*/, ''));
+          }
+        }
+        lastSeenLogLine = lastLine;
+      }
     }
   } catch (e) {}
 }
