@@ -1291,6 +1291,10 @@ UI_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-primary" type="button" onclick="showMedia()">Mostrar</button>
         <button class="btn btn-soft" type="button" onclick="hideMedia()">Ocultar</button>
       </div>
+      <div class="row" style="margin-top:8px;">
+        <input type="file" id="mediaFileInp" accept="image/*,video/*" style="display:none;" onchange="uploadMediaFile(this)">
+        <button class="btn btn-emerald btn-block" type="button" onclick="document.getElementById('mediaFileInp').click()">Elegir foto o video de galería</button>
+      </div>
     </article>
   </section>
 </main>
@@ -1581,6 +1585,26 @@ function showMedia() {
 function hideMedia() {
   cmd({ type: 'hide_media' });
   showToast('Multimedia ocultada');
+}
+
+function uploadMediaFile(inp) {
+  const file = inp.files && inp.files[0];
+  if (!file) return;
+  if (file.size > 15 * 1024 * 1024) {
+    showToast('El archivo supera 15 MB');
+    inp.value = '';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const res = String(reader.result || '');
+    const b64 = res.includes(',') ? res.split(',')[1] : res;
+    showToast('Enviando archivo a la PC...');
+    await cmd({ type: 'show_media', filename: file.name, mime: file.type || '', data_b64: b64 });
+    showToast('Archivo enviado a la PC');
+    inp.value = '';
+  };
+  reader.readAsDataURL(file);
 }
 
 function updateInputControlsUI(inp) {
