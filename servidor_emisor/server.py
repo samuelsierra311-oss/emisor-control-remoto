@@ -1,0 +1,1771 @@
+import os
+import re
+import time
+import json
+import threading
+import requests as http_requests
+from flask import Flask, request, jsonify, Response
+from flask_sock import Sock
+
+app = Flask(__name__)
+sock = Sock(app)
+
+SECRET_TOKEN = os.environ.get("SECRET_TOKEN", "CAMBIA_ESTE_TOKEN_SEGURO")
+OFFLINE_AFTER = 10
+
+DEFAULT_AI_KEYS = [
+    os.environ.get("GEMINI_API_KEY_1", "API_KEY_1_POR_DEFECTO"),
+    os.environ.get("GEMINI_API_KEY_2", "API_KEY_2_POR_DEFECTO"),
+    os.environ.get("GEMINI_API_KEY_3", "API_KEY_3_POR_DEFECTO"),
+    os.environ.get("GEMINI_API_KEY_4", "API_KEY_4_POR_DEFECTO"),
+    os.environ.get("GEMINI_API_KEY_5", "API_KEY_5_POR_DEFECTO"),
+]
+
+
+class KeyRotator5:
+    def __init__(self, keys):
+        self.lock = threading.Lock()
+        self.keys = list(keys[:5]) + ["API_KEY_POR_DEFECTO"] * max(0, 5 - len(keys))
+        self.cooldowns = [0.0] * 5
+        self.cursor = 0
+
+    def set_keys(self, new_keys):
+        with self.lock:
+            cleaned = [str(k).strip() for k in (new_keys or [])[:5]]
+            while len(cleaned) < 5:
+                cleaned.append("API_KEY_POR_DEFECTO")
+            self.keys = cleaned
+            self.cooldowns = [0.0] * 5
+            self.cursor = 0
+
+    def get_keys_info(self):
+        now = time.time()
+        with self.lock:
+            return [{"index": i + 1, "key": self.keys[i], "available": now >= self.cooldowns[i]} for i in range(5)]
+
+    def call_gemini(self, prompt_text, system_instruction=""):
+        with self.lock:
+            order = [(self.cursor + i) % 5 for i in range(5)]
+            self.cursor = (self.cursor + 1) % 5
+        last_err = "Sin claves configuradas"
+        for idx in order:
+            k = self.keys[idx]
+            if not k or k.startswith("API_KEY_") or time.time() < self.cooldowns[idx]:
+                continue
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={k}"
+            payload = {"contents": [{"parts": [{"text": prompt_text}]}]}
+            if system_instruction:
+                payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+            try:
+                r = http_requests.post(url, json=payload, timeout=18)
+                if r.status_code == 429:
+                    with self.lock:
+                        self.cooldowns[idx] = time.time() + 25.0
+                    last_err = f"Clave #{idx+1} en limite (429)"
+                    continue
+                if r.status_code != 200:
+                    last_err = f"Clave #{idx+1} error {r.status_code}"
+                    continue
+                cands = r.json().get("candidates", [])
+                if cands:
+                    txt = "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", [])).strip()
+                    if txt:
+                        return True, txt, idx + 1
+            except Exception as e:
+                last_err = f"Clave #{idx+1}: {e}"
+        return False, f"Fallo con las 5 APIs ({last_err})", None
+
+
+rotator = KeyRotator5(DEFAULT_AI_KEYS)
+lock = threading.Lock()
+devices = {}
+receptor_sockets = {}
+command_queues = {}
+audit_logs = []
+
+
+def _log(msg):
+    ts = time.strftime("%H:%M:%S")
+    audit_logs.append(f"[{ts}] {msg}")
+    if len(audit_logs) > 120:
+        del audit_logs[0:len(audit_logs) - 120]
+
+
+def authorized_token(tok):
+    return tok == SECRET_TOKEN
+
+
+def authorized_req():
+    auth = request.headers.get("Authorization", "")
+    qt = request.args.get("token", "")
+    return auth == f"Bearer {SECRET_TOKEN}" or qt == SECRET_TOKEN
+
+
+@app.before_request
+def guard():
+    if request.path.startswith("/api/") and not authorized_req():
+        return jsonify({"ok": False, "error": "No autorizado"}), 401
+
+
+def _upsert_device(dev_id, data, from_ws=False):
+    with lock:
+        prev = devices.get(dev_id, {})
+        live_enabled = data.get("live_view_enabled", prev.get("live_view_enabled", False))
+        frame = data.get("frame_jpeg_b64") if live_enabled else None
+        if frame is None and live_enabled:
+            frame = prev.get("frame_jpeg_b64")
+        if not live_enabled:
+            frame = None
+        devices[dev_id] = {
+            "device_id": dev_id,
+            "device_name": data.get("device_name") or prev.get("device_name", dev_id),
+            "live_view_enabled": bool(live_enabled),
+            "screen": data.get("screen") or prev.get("screen", [1920, 1080]),
+            "sys_info": data.get("sys_info") or prev.get("sys_info", {}),
+            "frame_jpeg_b64": frame,
+            "transport": "websocket" if from_ws else prev.get("transport", "http"),
+            "last_seen": time.time(),
+        }
+
+
+def _dispatch_command(dev_id, cmd):
+    delivered = False
+    with lock:
+        ws = receptor_sockets.get(dev_id)
+        if ws is not None:
+            try:
+                ws.send(json.dumps({"event": "command", "command": cmd}))
+                delivered = True
+            except Exception:
+                receptor_sockets.pop(dev_id, None)
+        if not delivered:
+            command_queues.setdefault(dev_id, []).append(cmd)
+        _log(f"Comando -> {dev_id}: {cmd.get('type')}")
+    return delivered
+
+
+@sock.route("/ws")
+def ws_endpoint(ws):
+    registered_id = None
+    try:
+        while True:
+            raw = ws.receive()
+            if raw is None:
+                break
+            msg = json.loads(raw)
+            ev = msg.get("event")
+            if ev in ("register_receptor", "heartbeat"):
+                if ev == "register_receptor" and not authorized_token(msg.get("token", "")):
+                    break
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    registered_id = dev_id
+                    with lock:
+                        receptor_sockets[dev_id] = ws
+                        pending = command_queues.pop(dev_id, [])
+                    _upsert_device(dev_id, msg, from_ws=True)
+                    for cmd in pending:
+                        try:
+                            ws.send(json.dumps({"event": "command", "command": cmd}))
+                        except Exception:
+                            break
+            elif ev == "details_update":
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    _upsert_device(dev_id, msg, from_ws=True)
+    except Exception:
+        pass
+    finally:
+        if registered_id:
+            with lock:
+                if receptor_sockets.get(registered_id) is ws:
+                    receptor_sockets.pop(registered_id, None)
+
+
+@app.route("/api/receptor/heartbeat", methods=["POST"])
+def http_heartbeat():
+    data = request.get_json(silent=True) or {}
+    dev_id = data.get("device_id")
+    if not dev_id:
+        return jsonify({"ok": False, "error": "Falta device_id"}), 400
+    _upsert_device(dev_id, data, from_ws=False)
+    with lock:
+        cmds = command_queues.pop(dev_id, [])
+    return jsonify({"ok": True, "commands": cmds})
+
+
+@app.route("/api/devices", methods=["GET"])
+def list_devices():
+    now = time.time()
+    out = []
+    with lock:
+        for dev_id, d in devices.items():
+            age = round(now - d["last_seen"], 1)
+            out.append({
+                "device_id": dev_id,
+                "device_name": d["device_name"],
+                "online": age <= OFFLINE_AFTER,
+                "seconds_ago": age,
+                "transport": d.get("transport", "http"),
+                "live_view_enabled": bool(d.get("live_view_enabled", False)),
+                "screen": d.get("screen", [1920, 1080]),
+                "sys_info": d.get("sys_info", {}),
+                "frame_jpeg_b64": d.get("frame_jpeg_b64") if d.get("live_view_enabled") else None,
+            })
+        logs_copy = list(audit_logs[-35:])
+    return jsonify({"ok": True, "devices": out, "logs": logs_copy, "ai_keys": rotator.get_keys_info()})
+
+
+@app.route("/api/ai/keys", methods=["POST"])
+def update_ai_keys():
+    body = request.get_json(silent=True) or {}
+    rotator.set_keys(body.get("keys", []))
+    return jsonify({"ok": True, "ai_keys": rotator.get_keys_info()})
+
+
+def _interpret_voice_or_text(prompt_text):
+    low = (prompt_text or "").lower().strip()
+    url_match = re.search(r"(https?://\S+|www\.\S+)", prompt_text or "")
+    if ("chrome" in low or "navegador" in low or "link" in low or "enlace" in low) and (
+        "con este link" in low or "este enlace" in low or ("link" in low and not url_match and "busca" not in low)
+    ):
+        return {
+            "reply": "Pega el enlace aqui y presiona Enter para abrirlo en la PC.",
+            "needs_input": {"input_type": "url", "command_type": "open_url"},
+            "commands": []
+        }
+    search_m = re.search(r"(?:abre\s+chrome\s+y\s+busca|busca\s+en\s+chrome|busca)\s+(.+)", low)
+    if search_m and "link" not in low:
+        q = search_m.group(1).strip()
+        return {"reply": f"Buscando '{q}' en la PC...", "needs_input": None, "commands": [{"type": "search_web", "query": q}]}
+    open_m = re.search(r"(?:abre|abrir|lanza|ejecuta)\s+(?:la\s+app\s+|el\s+programa\s+|aplicacion\s+)?(.+)", low)
+    if open_m and "chrome y busca" not in low:
+        app_q = open_m.group(1).strip()
+        return {"reply": f"Abriendo '{app_q}'...", "needs_input": None, "commands": [{"type": "launch_app", "app_name": app_q}]}
+    return None
+
+
+@app.route("/api/devices/<dev_id>/ai-chat", methods=["POST"])
+def ai_chat(dev_id):
+    body = request.get_json(silent=True) or {}
+    prompt_text = (body.get("prompt") or "").strip()
+    if not prompt_text:
+        return jsonify({"ok": False, "error": "Mensaje vacio"}), 400
+    preset = _interpret_voice_or_text(prompt_text)
+    if preset:
+        for c in preset.get("commands", []):
+            _dispatch_command(dev_id, c)
+        return jsonify({"ok": True, "reply": preset["reply"], "needs_input": preset["needs_input"], "commands": preset["commands"], "used_key": "regla_local"})
+    with lock:
+        dev_info = devices.get(dev_id, {})
+    sys_inst = 'Responde breve en espanol. Si envias comandos, agrega al final {"commands":[{"type":"launch_app","app_name":"..."}]}'
+    ok, ai_text, key_num = rotator.call_gemini(f"Dispositivo: {json.dumps(dev_info.get('sys_info', {}), ensure_ascii=False)}\nOrden: {prompt_text}", sys_inst)
+    dispatched = []
+    if ok:
+        m = re.search(r"\{[\s\S]*\"commands\"[\s\S]*\}", ai_text)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+                for c in parsed.get("commands", []):
+                    if isinstance(c, dict) and c.get("type") in ("launch_app", "search_web", "open_url", "create_desktop", "switch_desktop", "lock_pc", "request_details"):
+                        _dispatch_command(dev_id, c)
+                        dispatched.append(c)
+            except Exception:
+                pass
+    if not ok:
+        return jsonify({"ok": False, "error": ai_text}), 502
+    return jsonify({"ok": True, "reply": ai_text, "needs_input": None, "commands": dispatched, "used_key": f"API #{key_num}"})
+
+
+@app.route("/api/devices/<dev_id>/command", methods=["POST"])
+def send_command(dev_id):
+    cmd = request.get_json(silent=True) or {}
+    if not cmd.get("type"):
+        return jsonify({"ok": False, "error": "Falta type"}), 400
+    live = _dispatch_command(dev_id, cmd)
+    return jsonify({"ok": True, "live_ws": live, "command": cmd})
+
+
+UI_HTML = r"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Emisor Remoto — Panel de Control</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #FFFCE8;
+    --bg-accent: #FDF6D2;
+    --surface: #FFFFFF;
+    --surface-soft: #FAF8EE;
+    --border: #E8E1C5;
+    --border-strong: #D5CCB0;
+    --ink: #111827;
+    --ink-2: #374151;
+    --muted: #6B7280;
+    --primary: #2563EB;
+    --primary-hover: #1D4ED8;
+    --primary-soft: #EFF6FF;
+    --emerald: #059669;
+    --emerald-hover: #047857;
+    --emerald-soft: #ECFDF5;
+    --emerald-ink: #065F46;
+    --amber: #D97706;
+    --amber-hover: #B45309;
+    --amber-soft: #FFFBEB;
+    --amber-border: #F59E0B;
+    --danger: #DC2626;
+    --danger-hover: #B91C1C;
+    --danger-soft: #FEF2F2;
+    --slate: #1E293B;
+    --radius-lg: 18px;
+    --radius-md: 12px;
+    --radius-sm: 9px;
+    --shadow-sm: 0 2px 8px rgba(17, 24, 39, 0.04);
+    --shadow-md: 0 10px 28px rgba(17, 24, 39, 0.06);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: radial-gradient(circle at top right, #FFF9D6 0%, var(--bg) 52%, #FFFDF2 100%);
+    color: var(--ink);
+    font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+  }
+
+  /* Top Navigation Bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(255, 252, 232, 0.88);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 12px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .brand-mark {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%);
+    color: #FFFFFF;
+    display: grid;
+    place-items: center;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+    flex-shrink: 0;
+  }
+  .brand-title {
+    font-size: 1.05rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    line-height: 1.15;
+  }
+  .brand-sub {
+    font-size: 0.76rem;
+    color: var(--muted);
+    font-weight: 500;
+  }
+
+  .top-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    justify-content: flex-end;
+  }
+  .field-inline {
+    display: flex;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 0 10px;
+    height: 40px;
+    gap: 6px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .field-inline:focus-within {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+  }
+  .field-inline label {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .field-inline input, .field-inline select {
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--ink);
+    font-size: 0.88rem;
+    font-weight: 600;
+    font-family: inherit;
+    min-width: 145px;
+  }
+  .icon-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 4px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    transition: background .15s, color .15s;
+  }
+  .icon-btn:hover { background: var(--surface-soft); color: var(--ink); }
+
+  /* Status Pill */
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 40px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: 0.82rem;
+    font-weight: 700;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .status-pill.online {
+    background: var(--emerald-soft);
+    border-color: #A7F3D0;
+    color: var(--emerald-ink);
+  }
+  .status-pill.offline {
+    background: var(--danger-soft);
+    border-color: #FECACA;
+    color: #991B1B;
+  }
+  .status-pill.auth-err {
+    background: var(--amber-soft);
+    border-color: #FCD34D;
+    color: #92400E;
+  }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #9CA3AF;
+  }
+  .online .dot {
+    background: var(--emerald);
+    box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.22);
+  }
+  .offline .dot { background: var(--danger); }
+  .auth-err .dot { background: var(--amber); }
+
+  /* Main Layout */
+  .container {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 20px;
+    display: grid;
+    grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+  }
+  .col {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
+  }
+
+  /* Cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+    box-shadow: var(--shadow-md);
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .card-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    color: var(--primary);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+  .card-sub {
+    font-size: 0.78rem;
+    color: var(--muted);
+    margin: 2px 0 0;
+  }
+
+  /* Buttons & Inputs */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    padding: 9px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    font-family: inherit;
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform .08s ease, background .15s ease, border-color .15s ease, box-shadow .15s ease;
+    white-space: nowrap;
+  }
+  .btn:active { transform: translateY(1px); }
+  .btn-primary { background: var(--primary); color: #FFF; }
+  .btn-primary:hover { background: var(--primary-hover); }
+  .btn-emerald { background: var(--emerald); color: #FFF; }
+  .btn-emerald:hover { background: var(--emerald-hover); }
+  .btn-amber { background: var(--amber); color: #FFF; }
+  .btn-amber:hover { background: var(--amber-hover); }
+  .btn-danger { background: var(--danger); color: #FFF; }
+  .btn-danger:hover { background: var(--danger-hover); }
+  .btn-soft {
+    background: var(--surface-soft);
+    color: var(--ink);
+    border-color: var(--border-strong);
+  }
+  .btn-soft:hover { background: #F3EFE0; }
+  .btn-outline-danger {
+    background: var(--danger-soft);
+    color: #991B1B;
+    border-color: #FECACA;
+  }
+  .btn-outline-danger:hover { background: #FEE2E2; }
+  .btn-sm { padding: 7px 11px; font-size: 0.8rem; }
+  .btn-block { width: 100%; }
+
+  .input {
+    width: 100%;
+    padding: 10px 13px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: #FFFFFF;
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 0.9rem;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .input:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+  }
+
+  .row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .row-stretch > * { flex: 1; min-width: 110px; }
+
+  /* Segmented Quality Selector */
+  .seg {
+    display: inline-flex;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--primary);
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* Live Screen Area */
+  .off-placeholder {
+    background: linear-gradient(180deg, var(--surface-soft) 0%, #F7F3DF 100%);
+    border: 1.5px dashed var(--border-strong);
+    border-radius: var(--radius-md);
+    padding: 44px 20px;
+    text-align: center;
+    color: var(--ink-2);
+  }
+  .off-placeholder-icon {
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    display: inline-grid;
+    place-items: center;
+    margin-bottom: 12px;
+  }
+  .off-placeholder strong {
+    display: block;
+    font-size: 0.98rem;
+    color: var(--ink);
+    margin-bottom: 4px;
+  }
+  .off-placeholder span {
+    font-size: 0.84rem;
+    color: var(--muted);
+  }
+
+  #screenStage {
+    position: relative;
+    width: 100%;
+    background: #0F172A;
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+    display: none;
+    border: 1px solid #1E293B;
+    cursor: crosshair;
+  }
+  #screenStage.readonly { cursor: default; }
+  #screenImg {
+    width: 100%;
+    display: block;
+    min-height: 240px;
+    max-height: 540px;
+    object-fit: contain;
+    background: #0F172A;
+  }
+  .stage-badge {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    background: rgba(15, 23, 42, 0.78);
+    color: #F8FAFC;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 999px;
+    backdrop-filter: blur(6px);
+    pointer-events: none;
+  }
+  .click-ripple {
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 2px solid #60A5FA;
+    background: rgba(59, 130, 246, 0.28);
+    transform: translate(-50%, -50%) scale(0.5);
+    pointer-events: none;
+    animation: rippleOut 0.45s ease-out forwards;
+  }
+  @keyframes rippleOut {
+    to { transform: translate(-50%, -50%) scale(1.9); opacity: 0; }
+  }
+
+  #liveControls {
+    display: none;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .key-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .key-cap {
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-soft);
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background .12s, border-color .12s;
+  }
+  .key-cap:hover { background: #EFEAD4; border-color: #C4B894; }
+
+  /* System Details Grid */
+  .grid-info {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+  }
+  .kv {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 11px 13px;
+  }
+  .kv-label {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .kv-val {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--ink);
+    word-break: break-word;
+  }
+  .kv-sub {
+    font-size: 0.76rem;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .meter {
+    height: 6px;
+    border-radius: 999px;
+    background: #E5E7EB;
+    margin-top: 7px;
+    overflow: hidden;
+  }
+  .meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--primary);
+    transition: width .3s ease;
+  }
+
+  /* AI Chat */
+  .chat-box {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 12px;
+    height: 240px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .msg {
+    max-width: 92%;
+    padding: 9px 12px;
+    border-radius: 12px;
+    font-size: 0.86rem;
+    line-height: 1.42;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .msg-user {
+    align-self: flex-end;
+    background: var(--primary);
+    color: #FFFFFF;
+    border-bottom-right-radius: 4px;
+  }
+  .msg-ai {
+    align-self: flex-start;
+    background: #FFFFFF;
+    color: var(--ink);
+    border: 1px solid var(--border);
+    border-bottom-left-radius: 4px;
+  }
+  .msg-sys {
+    align-self: center;
+    background: #F3EFE0;
+    color: var(--ink-2);
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 999px;
+  }
+  .msg-err {
+    align-self: flex-start;
+    background: var(--danger-soft);
+    color: #991B1B;
+    border: 1px solid #FECACA;
+  }
+  .msg-meta {
+    display: block;
+    font-size: 0.7rem;
+    font-weight: 700;
+    opacity: 0.75;
+    margin-bottom: 2px;
+  }
+
+  /* Dynamic Link Prompt */
+  #promptInputBox {
+    display: none;
+    background: var(--amber-soft);
+    border: 1.5px solid var(--amber-border);
+    border-radius: var(--radius-md);
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  #promptInputBox label {
+    display: block;
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: #92400E;
+    margin-bottom: 6px;
+  }
+
+  /* Quick Chips */
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .chip {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    color: var(--ink-2);
+    border-radius: 999px;
+    padding: 5px 10px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  .chip:hover { background: #F1ECCF; border-color: var(--border-strong); color: var(--ink); }
+
+  /* API Keys Details */
+  details.keys-box {
+    margin-top: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface-soft);
+    padding: 10px 12px;
+  }
+  details.keys-box summary {
+    cursor: pointer;
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--ink);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details.keys-box summary::-webkit-details-marker { display: none; }
+  .key-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .key-badge {
+    font-size: 0.7rem;
+    font-weight: 700;
+    padding: 3px 7px;
+    border-radius: 6px;
+    min-width: 58px;
+    text-align: center;
+  }
+  .key-ok { background: var(--emerald-soft); color: var(--emerald-ink); }
+  .key-cool { background: var(--amber-soft); color: #92400E; }
+
+  /* Native Inputs & Controls */
+  .toggle-tile {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 11px 13px;
+    margin-bottom: 8px;
+  }
+  .toggle-info strong {
+    display: block;
+    font-size: 0.88rem;
+    color: var(--ink);
+  }
+  .toggle-info span {
+    font-size: 0.76rem;
+    color: var(--muted);
+  }
+
+  .section-label {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin: 14px 0 8px;
+  }
+
+  .power-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .danger-zone {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px dashed #FCA5A5;
+  }
+
+  /* Logs */
+  .logs {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.78rem;
+    line-height: 1.5;
+    background: #111827;
+    color: #E2E8F0;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    max-height: 170px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: #111827;
+    color: #FFF;
+    padding: 10px 16px;
+    border-radius: 11px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity .2s ease, transform .2s ease;
+    z-index: 90;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 980px) {
+    .container { grid-template-columns: 1fr; padding: 14px; }
+    .top-controls { justify-content: flex-start; }
+  }
+  @media (max-width: 600px) {
+    .topbar-inner { padding: 10px 14px; }
+    .field-inline { width: 100%; }
+    .field-inline input, .field-inline select { flex: 1; }
+    .status-pill { width: 100%; justify-content: center; }
+    .card { padding: 15px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+      </div>
+      <div>
+        <div class="brand-title">Emisor Remoto</div>
+        <div class="brand-sub">Control, pantalla en vivo e IA</div>
+      </div>
+    </div>
+
+    <div class="top-controls">
+      <div class="field-inline">
+        <label for="tok">Token</label>
+        <input type="password" id="tok" placeholder="Token secreto" autocomplete="off">
+        <button class="icon-btn" type="button" onclick="toggleTokenVis()" title="Mostrar u ocultar token" aria-label="Mostrar token">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+
+      <div class="field-inline">
+        <label for="devSel">Equipo</label>
+        <select id="devSel" onchange="draw()">
+          <option value="">Sin dispositivos</option>
+        </select>
+      </div>
+
+      <div id="stateBadge" class="status-pill">
+        <span class="dot"></span>
+        <span>Esperando conexión...</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+  <!-- LEFT COLUMN: LIVE SCREEN & SYSTEM DETAILS -->
+  <section class="col">
+    <article class="card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+          </div>
+          <div>
+            <h2>Pantalla en tiempo real</h2>
+            <p class="card-sub">Apagada por defecto · Clic izquierdo, clic derecho y doble clic</p>
+          </div>
+        </div>
+        <div class="seg" role="group" aria-label="Calidad de video">
+          <button type="button" id="profLow" onclick="setProfile('low')">Baja</button>
+          <button type="button" id="profBal" class="active" onclick="setProfile('balanced')">Media</button>
+          <button type="button" id="profHigh" onclick="setProfile('high')">Alta</button>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom: 12px;">
+        <button id="liveBtn" class="btn btn-emerald" type="button" onclick="toggleLiveView()">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          <span>Ver pantalla en tiempo real</span>
+        </button>
+        <button id="readOnlyBtn" class="btn btn-soft" type="button" onclick="toggleReadOnly()">
+          Modo control: ACTIVO
+        </button>
+      </div>
+
+      <div id="liveOffBox" class="off-placeholder">
+        <div class="off-placeholder-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+        </div>
+        <strong>Pantalla en vivo apagada</strong>
+        <span>El receptor no envía capturas hasta que pulses "Ver pantalla en tiempo real".</span>
+      </div>
+
+      <div id="screenStage">
+        <span id="stageBadge" class="stage-badge">EN VIVO · CONTROL ACTIVO</span>
+        <img id="screenImg" alt="Pantalla remota en vivo" draggable="false">
+      </div>
+
+      <div id="liveControls">
+        <div class="row">
+          <input class="input" type="text" id="txt" style="flex:1;" placeholder="Escribir texto en la PC remota y presionar Enter..." onkeydown="if(event.key==='Enter'){sendTxt();}">
+          <button class="btn btn-primary" type="button" onclick="sendTxt()">Enviar texto</button>
+        </div>
+        <div class="key-strip">
+          <button class="key-cap" type="button" onclick="sendKey('enter')">Enter</button>
+          <button class="key-cap" type="button" onclick="sendKey('esc')">Esc</button>
+          <button class="key-cap" type="button" onclick="sendKey('tab')">Tab</button>
+          <button class="key-cap" type="button" onclick="sendKey('backspace')">Borrar</button>
+          <button class="key-cap" type="button" onclick="sendKey('space')">Espacio</button>
+          <button class="key-cap" type="button" onclick="sendKey('win')">Win</button>
+          <button class="key-cap" type="button" onclick="sendKey('up')">↑</button>
+          <button class="key-cap" type="button" onclick="sendKey('down')">↓</button>
+          <button class="key-cap" type="button" onclick="sendKey('left')">←</button>
+          <button class="key-cap" type="button" onclick="sendKey('right')">→</button>
+        </div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          </div>
+          <div>
+            <h2>Detalles del sistema</h2>
+            <p class="card-sub">Estado de hardware, red, batería y pantalla del receptor</p>
+          </div>
+        </div>
+        <button class="btn btn-soft btn-sm" type="button" onclick="refreshDetails()">Actualizar</button>
+      </div>
+      <div class="grid-info" id="detailsGrid">
+        <div class="kv"><div class="kv-label">Estado</div><div class="kv-val">Sin datos</div></div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-head" style="margin-bottom:10px;">
+        <div class="card-title-wrap">
+          <div class="card-icon">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          </div>
+          <div>
+            <h2>Registro de actividad</h2>
+            <p class="card-sub">Últimos comandos despachados al equipo</p>
+          </div>
+        </div>
+      </div>
+      <div class="logs" id="logsBox">Esperando eventos...</div>
+    </article>
+  </section>
+
+  <!-- RIGHT COLUMN: AI CHAT, INPUTS, DESKTOPS, POWER -->
+  <section class="col">
+    <article class="card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--amber);">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+          </div>
+          <div>
+            <h2>Chat y Voz con IA</h2>
+            <p class="card-sub">Rotación automática de 5 APIs de Google AI Studio</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="chat-box" id="chatBox">
+        <div class="msg msg-sys">Listo para recibir instrucciones por texto o voz</div>
+      </div>
+
+      <div id="promptInputBox">
+        <label for="dynamicLinkInp">Pega el enlace y presiona Enter para abrirlo en la PC:</label>
+        <div class="row">
+          <input class="input" type="text" id="dynamicLinkInp" style="flex:1;" placeholder="https://..." onkeydown="if(event.key==='Enter'){submitDynamicLink();}">
+          <button class="btn btn-amber" type="button" onclick="submitDynamicLink()">Abrir</button>
+        </div>
+      </div>
+
+      <div class="row">
+        <input class="input" type="text" id="aiPromptInp" style="flex:1;" placeholder="Ej: abre chrome con este link / busca clima / abre bloc de notas" onkeydown="if(event.key==='Enter'){sendAiPrompt();}">
+        <button class="btn btn-primary" type="button" onclick="sendAiPrompt()">Enviar</button>
+        <button class="btn btn-amber" type="button" id="voiceBtn" onclick="startVoiceInput()" title="Dictar por voz">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+          <span>Voz</span>
+        </button>
+      </div>
+
+      <div class="chips">
+        <button class="chip" type="button" onclick="useChip('Abre Chrome con este link')">Abrir link en Chrome</button>
+        <button class="chip" type="button" onclick="useChip('Abre Chrome y busca noticias de hoy')">Buscar en Chrome</button>
+        <button class="chip" type="button" onclick="useChip('Abre calculadora')">Abrir Calculadora</button>
+      </div>
+
+      <details class="keys-box">
+        <summary>
+          <span>Configurar 5 API Keys de Google AI Studio</span>
+          <span style="font-size:0.75rem; color:var(--muted);">Mostrar / Ocultar</span>
+        </summary>
+        <div style="margin-top:8px;">
+          <div class="key-row"><span id="kb1" class="key-badge key-ok">#1</span><input class="input" type="text" id="apiKey1" placeholder="API Key 1"></div>
+          <div class="key-row"><span id="kb2" class="key-badge key-ok">#2</span><input class="input" type="text" id="apiKey2" placeholder="API Key 2"></div>
+          <div class="key-row"><span id="kb3" class="key-badge key-ok">#3</span><input class="input" type="text" id="apiKey3" placeholder="API Key 3"></div>
+          <div class="key-row"><span id="kb4" class="key-badge key-ok">#4</span><input class="input" type="text" id="apiKey4" placeholder="API Key 4"></div>
+          <div class="key-row"><span id="kb5" class="key-badge key-ok">#5</span><input class="input" type="text" id="apiKey5" placeholder="API Key 5"></div>
+          <button class="btn btn-emerald btn-block" style="margin-top:10px;" type="button" onclick="saveAiKeys()">Guardar las 5 API Keys</button>
+        </div>
+      </details>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </div>
+          <div>
+            <h2>Entradas nativas y escritorios</h2>
+            <p class="card-sub">Bloqueo de mouse/teclado locales y escritorios virtuales</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="toggle-tile">
+        <div class="toggle-info">
+          <strong>Mouse nativo de la PC</strong>
+          <span id="mouseNativeSub">Estado: habilitado</span>
+        </div>
+        <button id="mouseNativeBtn" class="btn btn-soft btn-sm" type="button" onclick="toggleNativeMouse()">Bloquear</button>
+      </div>
+
+      <div class="toggle-tile">
+        <div class="toggle-info">
+          <strong>Teclado nativo de la PC</strong>
+          <span id="kbNativeSub">Estado: habilitado</span>
+        </div>
+        <button id="kbNativeBtn" class="btn btn-soft btn-sm" type="button" onclick="toggleNativeKeyboard()">Bloquear</button>
+      </div>
+
+      <div class="section-label">Escritorios virtuales de Windows</div>
+      <div class="row row-stretch">
+        <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('prev')">← Anterior</button>
+        <button class="btn btn-primary btn-sm" type="button" onclick="createDesktop()">+ Nuevo</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('next')">Siguiente →</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--danger);">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+          </div>
+          <div>
+            <h2>Energía y receptor</h2>
+            <p class="card-sub">Acciones de sesión, energía y cierre remoto del receptor</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="power-grid">
+        <button class="btn btn-soft" type="button" onclick="lockPc()">Bloquear PC</button>
+        <button class="btn btn-soft" type="button" onclick="powerAction('sleep', 'suspender la PC')">Suspender</button>
+        <button class="btn btn-amber" type="button" onclick="powerAction('restart', 'reiniciar la PC')">Reiniciar PC</button>
+        <button class="btn btn-danger" type="button" onclick="powerAction('shutdown', 'apagar la PC')">Apagar PC</button>
+      </div>
+
+      <div class="danger-zone">
+        <button class="btn btn-outline-danger btn-block" type="button" onclick="stopReceptor()">
+          Apagar receptor en la PC (solo desde emisor)
+        </button>
+      </div>
+    </article>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let devs = [];
+let lastPct = { x: 0.5, y: 0.5 };
+let localLiveActive = false;
+let readOnlyLive = false;
+let keysLoaded = false;
+let nativeMouseEnabled = true;
+let nativeKeyboardEnabled = true;
+let currentProfile = 'balanced';
+
+const tok = document.getElementById('tok');
+tok.value = localStorage.getItem('tok') || '';
+tok.addEventListener('change', () => {
+  localStorage.setItem('tok', tok.value.trim());
+  keysLoaded = false;
+  poll();
+  showToast('Token actualizado');
+});
+
+function toggleTokenVis() {
+  tok.type = tok.type === 'password' ? 'text' : 'password';
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function h() {
+  return {
+    'Authorization': 'Bearer ' + tok.value.trim(),
+    'Content-Type': 'application/json'
+  };
+}
+
+function appendChat(role, text, meta) {
+  const box = document.getElementById('chatBox');
+  const div = document.createElement('div');
+  div.className = 'msg ' + (role === 'user' ? 'msg-user' : role === 'ai' ? 'msg-ai' : role === 'err' ? 'msg-err' : 'msg-sys');
+  if (meta) {
+    const m = document.createElement('span');
+    m.className = 'msg-meta';
+    m.textContent = meta;
+    div.appendChild(m);
+  }
+  div.appendChild(document.createTextNode(text));
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+function useChip(text) {
+  const inp = document.getElementById('aiPromptInp');
+  inp.value = text;
+  inp.focus();
+}
+
+function startVoiceInput() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    appendChat('sys', 'Tu navegador no soporta dictado de voz. Usa el campo de texto.');
+    return;
+  }
+  const btn = document.getElementById('voiceBtn');
+  const r = new SR();
+  r.lang = 'es-ES';
+  btn.textContent = 'Escuchando...';
+  appendChat('sys', 'Escuchando instrucción de voz...');
+  r.onresult = (e) => {
+    document.getElementById('aiPromptInp').value = e.results[0][0].transcript;
+    sendAiPrompt();
+  };
+  r.onerror = () => appendChat('err', 'No se pudo capturar el audio de voz.');
+  r.onend = () => {
+    btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg><span>Voz</span>';
+  };
+  r.start();
+}
+
+async function sendAiPrompt() {
+  const id = document.getElementById('devSel').value;
+  const inp = document.getElementById('aiPromptInp');
+  const text = inp.value.trim();
+  if (!text) return;
+  if (!id) {
+    appendChat('err', 'No hay ningún dispositivo conectado seleccionado.');
+    return;
+  }
+  appendChat('user', text, 'Tú');
+  inp.value = '';
+  try {
+    const r = await fetch(`/api/devices/${encodeURIComponent(id)}/ai-chat`, {
+      method: 'POST',
+      headers: h(),
+      body: JSON.stringify({ prompt: text })
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      appendChat('err', j.error || 'Error en la solicitud de IA');
+      return;
+    }
+    appendChat('ai', j.reply || '', `IA (${j.used_key || 'local'})`);
+    const box = document.getElementById('promptInputBox');
+    if (j.needs_input && j.needs_input.input_type === 'url') {
+      box.style.display = 'block';
+      document.getElementById('dynamicLinkInp').focus();
+    } else {
+      box.style.display = 'none';
+    }
+  } catch (e) {
+    appendChat('err', 'Error de conexión con el servidor.');
+  }
+}
+
+async function submitDynamicLink() {
+  const l = document.getElementById('dynamicLinkInp');
+  const v = l.value.trim();
+  if (!v) return;
+  await cmd({ type: 'open_url', url: v });
+  appendChat('sys', 'Enlace enviado a la PC: ' + v);
+  l.value = '';
+  document.getElementById('promptInputBox').style.display = 'none';
+}
+
+async function saveAiKeys() {
+  const keys = [1, 2, 3, 4, 5].map(i => document.getElementById('apiKey' + i).value.trim());
+  try {
+    const r = await fetch('/api/ai/keys', {
+      method: 'POST',
+      headers: h(),
+      body: JSON.stringify({ keys })
+    });
+    const j = await r.json();
+    if (j.ok) {
+      appendChat('sys', '5 API Keys guardadas correctamente.');
+      showToast('5 API Keys guardadas');
+    } else {
+      showToast(j.error || 'No autorizado');
+    }
+  } catch (e) {
+    showToast('Error al guardar API Keys');
+  }
+}
+
+async function cmd(c) {
+  const id = document.getElementById('devSel').value;
+  if (!id) {
+    showToast('Selecciona un dispositivo primero');
+    return false;
+  }
+  try {
+    const r = await fetch(`/api/devices/${encodeURIComponent(id)}/command`, {
+      method: 'POST',
+      headers: h(),
+      body: JSON.stringify(c)
+    });
+    const j = await r.json();
+    if (!j.ok) showToast(j.error || 'Error al enviar comando');
+    return !!j.ok;
+  } catch (e) {
+    showToast('Error de red al enviar comando');
+    return false;
+  }
+}
+
+async function toggleLiveView() {
+  localLiveActive = !localLiveActive;
+  await cmd({ type: 'set_live_view', enabled: localLiveActive });
+  const btn = document.getElementById('liveBtn');
+  if (localLiveActive) {
+    btn.className = 'btn btn-danger';
+    btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>Apagar pantalla en vivo</span>';
+  } else {
+    btn.className = 'btn btn-emerald';
+    btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg><span>Ver pantalla en tiempo real</span>';
+  }
+  document.getElementById('screenStage').style.display = localLiveActive ? 'block' : 'none';
+  document.getElementById('liveOffBox').style.display = localLiveActive ? 'none' : 'block';
+  document.getElementById('liveControls').style.display = localLiveActive ? 'block' : 'none';
+}
+
+async function toggleReadOnly() {
+  readOnlyLive = !readOnlyLive;
+  const btn = document.getElementById('readOnlyBtn');
+  const stage = document.getElementById('screenStage');
+  const badge = document.getElementById('stageBadge');
+  btn.textContent = readOnlyLive ? 'Modo control: SOLO VER' : 'Modo control: ACTIVO';
+  btn.className = readOnlyLive ? 'btn btn-amber' : 'btn btn-soft';
+  stage.classList.toggle('readonly', readOnlyLive);
+  badge.textContent = readOnlyLive ? 'EN VIVO · SOLO VER' : 'EN VIVO · CONTROL ACTIVO';
+  await cmd({ type: 'set_read_only', read_only: readOnlyLive });
+}
+
+async function setProfile(p) {
+  currentProfile = p;
+  document.getElementById('profLow').classList.toggle('active', p === 'low');
+  document.getElementById('profBal').classList.toggle('active', p === 'balanced');
+  document.getElementById('profHigh').classList.toggle('active', p === 'high');
+  await cmd({ type: 'set_stream_profile', profile: p });
+  showToast('Calidad: ' + (p === 'low' ? 'Baja' : p === 'high' ? 'Alta' : 'Media'));
+}
+
+function sendTxt() {
+  if (readOnlyLive) { showToast('Desactiva "Solo ver" para escribir'); return; }
+  const el = document.getElementById('txt');
+  if (!el.value) return;
+  cmd({ type: 'key_text', text: el.value });
+  el.value = '';
+}
+
+function sendKey(k) {
+  if (readOnlyLive) { showToast('Desactiva "Solo ver" para enviar teclas'); return; }
+  cmd({ type: 'key_press', key: k });
+}
+
+function refreshDetails() {
+  cmd({ type: 'request_details' });
+  showToast('Solicitando detalles...');
+}
+
+function toggleNativeMouse() {
+  nativeMouseEnabled = !nativeMouseEnabled;
+  cmd({ type: 'set_native_mouse', enabled: nativeMouseEnabled });
+  updateInputControlsUI({ native_mouse_enabled: nativeMouseEnabled, native_keyboard_enabled: nativeKeyboardEnabled });
+  showToast(nativeMouseEnabled ? 'Mouse nativo habilitado' : 'Mouse nativo bloqueado');
+}
+
+function toggleNativeKeyboard() {
+  nativeKeyboardEnabled = !nativeKeyboardEnabled;
+  cmd({ type: 'set_native_keyboard', enabled: nativeKeyboardEnabled });
+  updateInputControlsUI({ native_mouse_enabled: nativeMouseEnabled, native_keyboard_enabled: nativeKeyboardEnabled });
+  showToast(nativeKeyboardEnabled ? 'Teclado nativo habilitado' : 'Teclado nativo bloqueado');
+}
+
+function createDesktop() {
+  cmd({ type: 'create_desktop' });
+  showToast('Creando nuevo escritorio virtual');
+}
+
+function switchDesktop(dir) {
+  cmd({ type: 'switch_desktop', direction: dir });
+}
+
+function lockPc() {
+  if (confirm('¿Bloquear la sesión de Windows en la PC remota?')) {
+    cmd({ type: 'lock_pc' });
+    showToast('PC bloqueada');
+  }
+}
+
+function powerAction(action, label) {
+  if (confirm(`¿Seguro que deseas ${label}?`)) {
+    cmd({ type: 'power_action', action });
+    showToast('Acción de energía enviada');
+  }
+}
+
+function stopReceptor() {
+  if (confirm('¿Apagar el servicio receptor en la PC remota? Solo podrá volver a iniciarse desde la PC.')) {
+    cmd({ type: 'shutdown_receptor' });
+    showToast('Orden de apagado del receptor enviada');
+  }
+}
+
+function updateInputControlsUI(inp) {
+  if (!inp) return;
+  if (typeof inp.native_mouse_enabled === 'boolean') nativeMouseEnabled = inp.native_mouse_enabled;
+  if (typeof inp.native_keyboard_enabled === 'boolean') nativeKeyboardEnabled = inp.native_keyboard_enabled;
+
+  const mSub = document.getElementById('mouseNativeSub');
+  const mBtn = document.getElementById('mouseNativeBtn');
+  mSub.textContent = nativeMouseEnabled ? 'Estado: habilitado' : 'Estado: BLOQUEADO';
+  mBtn.textContent = nativeMouseEnabled ? 'Bloquear' : 'Desbloquear';
+  mBtn.className = nativeMouseEnabled ? 'btn btn-soft btn-sm' : 'btn btn-amber btn-sm';
+
+  const kSub = document.getElementById('kbNativeSub');
+  const kBtn = document.getElementById('kbNativeBtn');
+  kSub.textContent = nativeKeyboardEnabled ? 'Estado: habilitado' : 'Estado: BLOQUEADO';
+  kBtn.textContent = nativeKeyboardEnabled ? 'Bloquear' : 'Desbloquear';
+  kBtn.className = nativeKeyboardEnabled ? 'btn btn-soft btn-sm' : 'btn btn-amber btn-sm';
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function renderDetails(info) {
+  const g = document.getElementById('detailsGrid');
+  if (!info || !Object.keys(info).length) {
+    g.innerHTML = '<div class="kv"><div class="kv-label">Estado</div><div class="kv-val">Sin datos recibidos</div></div>';
+    return;
+  }
+  const scr = info.screen || {};
+  const net = info.network || {};
+  const disk = info.disk_system || null;
+  const batt = info.battery || null;
+  const ramPct = info.ram_load_pct;
+
+  const items = [
+    {
+      label: 'Equipo / Usuario',
+      val: info.hostname || '-',
+      sub: info.username ? `Usuario: ${info.username}` : ''
+    },
+    {
+      label: 'Sistema Operativo',
+      val: info.os || '-',
+      sub: info.architecture ? `${info.architecture} · ${info.cpu_count || '?'} hilos` : ''
+    },
+    {
+      label: 'Memoria RAM',
+      val: ramPct !== undefined && ramPct !== null ? `${ramPct}% en uso` : 'N/D',
+      sub: info.ram_avail_mb ? `${info.ram_avail_mb} MB libres de ${info.ram_total_mb || '?'} MB` : '',
+      meter: ramPct
+    },
+    {
+      label: 'Disco Sistema',
+      val: disk ? `${disk.used_pct}% usado` : 'N/D',
+      sub: disk ? `${disk.free_gb} GB libres de ${disk.total_gb} GB` : '',
+      meter: disk ? disk.used_pct : null
+    },
+    {
+      label: 'Pantalla',
+      val: `${scr.width || '?'} × ${scr.height || '?'}`,
+      sub: scr.monitors ? `${scr.monitors} monitor(es)` : ''
+    },
+    {
+      label: 'Red',
+      val: net.local_ip || 'N/D',
+      sub: net.public_ip ? `Pública: ${net.public_ip}` : (net.connection_type || '')
+    },
+    {
+      label: 'Batería',
+      val: batt && batt.has_battery ? `${batt.percent}%` : 'Escritorio / AC',
+      sub: batt ? (batt.status || '') : ''
+    },
+    {
+      label: 'Versión y Uptime',
+      val: info.app_version || '-',
+      sub: info.uptime_formatted ? `Activo: ${info.uptime_formatted}` : ''
+    }
+  ];
+
+  g.innerHTML = items.map(it => {
+    const meterHtml = (typeof it.meter === 'number')
+      ? `<div class="meter"><div class="meter-fill" style="width:${Math.min(100, Math.max(0, it.meter))}%; background:${it.meter > 85 ? 'var(--danger)' : it.meter > 65 ? 'var(--amber)' : 'var(--primary)'};"></div></div>`
+      : '';
+    return `<div class="kv"><div class="kv-label">${esc(it.label)}</div><div class="kv-val">${esc(it.val)}</div>${it.sub ? `<div class="kv-sub">${esc(it.sub)}</div>` : ''}${meterHtml}</div>`;
+  }).join('');
+
+  if (info.input_state) updateInputControlsUI(info.input_state);
+}
+
+function draw() {
+  const id = document.getElementById('devSel').value;
+  const d = devs.find(x => x.device_id === id);
+  const badge = document.getElementById('stateBadge');
+  if (!d) {
+    badge.className = 'status-pill';
+    badge.innerHTML = '<span class="dot"></span><span>Sin dispositivos</span>';
+    return;
+  }
+  if (d.online) {
+    badge.className = 'status-pill online';
+    badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · EN LÍNEA (${esc((d.transport || 'ws').toUpperCase())})</span>`;
+  } else {
+    badge.className = 'status-pill offline';
+    badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · OFFLINE (${d.seconds_ago}s)</span>`;
+  }
+  renderDetails(d.sys_info || {});
+  if (localLiveActive && d.live_view_enabled && d.frame_jpeg_b64) {
+    document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + d.frame_jpeg_b64;
+  }
+}
+
+async function poll() {
+  const t = tok.value.trim();
+  const badge = document.getElementById('stateBadge');
+  if (!t) {
+    badge.className = 'status-pill auth-err';
+    badge.innerHTML = '<span class="dot"></span><span>Ingresa el Token</span>';
+    return;
+  }
+  try {
+    const r = await fetch('/api/devices', { headers: { 'Authorization': 'Bearer ' + t } });
+    if (r.status === 401) {
+      badge.className = 'status-pill auth-err';
+      badge.innerHTML = '<span class="dot"></span><span>Token inválido (401)</span>';
+      return;
+    }
+    const j = await r.json();
+    if (!j.ok) return;
+    devs = j.devices || [];
+
+    if (j.ai_keys) {
+      j.ai_keys.forEach(k => {
+        const kb = document.getElementById('kb' + k.index);
+        if (kb) {
+          kb.className = 'key-badge ' + (k.available ? 'key-ok' : 'key-cool');
+          kb.textContent = k.available ? `#${k.index} OK` : `#${k.index} 429`;
+        }
+        if (!keysLoaded) {
+          const el = document.getElementById('apiKey' + k.index);
+          if (el) el.value = k.key || '';
+        }
+      });
+      keysLoaded = true;
+    }
+
+    const sel = document.getElementById('devSel');
+    const cur = sel.value;
+    sel.innerHTML = '';
+    if (!devs.length) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = 'Sin dispositivos';
+      sel.appendChild(o);
+    } else {
+      devs.forEach(d => {
+        const o = document.createElement('option');
+        o.value = d.device_id;
+        o.textContent = `${d.device_name} [${d.online ? 'ON' : 'OFF'}]`;
+        sel.appendChild(o);
+      });
+      if (cur && devs.some(d => d.device_id === cur)) sel.value = cur;
+    }
+    draw();
+    if (j.logs) {
+      const lb = document.getElementById('logsBox');
+      lb.textContent = j.logs.length ? j.logs.join('\n') : 'Sin comandos registrados aún.';
+      lb.scrollTop = lb.scrollHeight;
+    }
+  } catch (e) {}
+}
+
+const stage = document.getElementById('screenStage');
+function getPct(cx, cy) {
+  const r = document.getElementById('screenImg').getBoundingClientRect();
+  if (!r.width || !r.height) return { x: 0.5, y: 0.5 };
+  return {
+    x: Math.max(0, Math.min(1, (cx - r.left) / r.width)),
+    y: Math.max(0, Math.min(1, (cy - r.top) / r.height))
+  };
+}
+
+function showRipple(clientX, clientY) {
+  const rect = stage.getBoundingClientRect();
+  const rip = document.createElement('div');
+  rip.className = 'click-ripple';
+  rip.style.left = (clientX - rect.left) + 'px';
+  rip.style.top = (clientY - rect.top) + 'px';
+  stage.appendChild(rip);
+  setTimeout(() => rip.remove(), 460);
+}
+
+stage.addEventListener('pointerdown', e => {
+  if (!localLiveActive || readOnlyLive) return;
+  if (e.button === 2) return;
+  lastPct = getPct(e.clientX, e.clientY);
+  showRipple(e.clientX, e.clientY);
+  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button: 'left', count: 1 });
+});
+
+stage.addEventListener('dblclick', e => {
+  if (!localLiveActive || readOnlyLive) return;
+  lastPct = getPct(e.clientX, e.clientY);
+  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button: 'left', count: 2 });
+});
+
+stage.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  if (!localLiveActive || readOnlyLive) return;
+  lastPct = getPct(e.clientX, e.clientY);
+  showRipple(e.clientX, e.clientY);
+  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button: 'right', count: 1 });
+});
+
+setInterval(poll, 450);
+poll();
+</script>
+</body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    return Response(UI_HTML, mimetype="text/html; charset=utf-8")
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
