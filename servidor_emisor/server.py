@@ -333,6 +333,8 @@ UI_HTML = r"""<!DOCTYPE html>
   html, body {
     margin: 0;
     padding: 0;
+    overflow-x: hidden;
+    max-width: 100vw;
     background: radial-gradient(circle at top right, #FFF9D6 0%, var(--bg) 52%, #FFFDF2 100%);
     color: var(--ink);
     font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
@@ -1113,6 +1115,17 @@ UI_HTML = r"""<!DOCTYPE html>
           <button class="key-cap" type="button" onclick="sendKey('right')">→</button>
         </div>
       </div>
+
+      <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+        <div class="section-label" style="margin-top:0;">Pad táctil del mouse</div>
+        <div id="touchPad" style="height:120px; border-radius:12px; background:var(--surface-soft); border:1.5px dashed var(--border-strong); display:grid; place-items:center; color:var(--muted); font-size:0.82rem; font-weight:600; touch-action:none; user-select:none; cursor:crosshair;">
+          Desliza aquí para mover el mouse en la PC
+        </div>
+        <div class="row row-stretch" style="margin-top:8px;">
+          <button class="btn btn-soft btn-sm" type="button" onclick="padClick('left')">Clic izquierdo</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="padClick('right')">Clic derecho</button>
+        </div>
+      </div>
     </article>
 
     <article class="card">
@@ -1130,6 +1143,10 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="grid-info" id="detailsGrid">
         <div class="kv"><div class="kv-label">Estado</div><div class="kv-val">Sin datos</div></div>
+      </div>
+      <div class="row" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+        <input class="input" type="text" id="renameInp" style="flex:1;" placeholder="Nuevo nombre para este equipo..." onkeydown="if(event.key==='Enter'){renameDevice();}">
+        <button class="btn btn-primary btn-sm" type="button" onclick="renameDevice()">Renombrar</button>
       </div>
     </article>
 
@@ -1241,6 +1258,18 @@ UI_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('prev')">← Anterior</button>
         <button class="btn btn-primary btn-sm" type="button" onclick="createDesktop()">+ Nuevo</button>
         <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('next')">Siguiente →</button>
+      </div>
+
+      <div class="section-label">Dispositivos externos (USB / HID)</div>
+      <div class="power-grid">
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('ext_mouse', false)">Desconectar Mouse ext.</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('ext_mouse', true)">Reconectar Mouse ext.</button>
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('ext_keyboard', false)">Desconectar Teclado ext.</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('ext_keyboard', true)">Reconectar Teclado ext.</button>
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('usb_storage', false)">Desconectar Pendrives</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('usb_storage', true)">Reconectar Pendrives</button>
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('usb_net', false)">Desconectar Wi-Fi USB</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('usb_net', true)">Reconectar Wi-Fi USB</button>
       </div>
     </article>
 
@@ -1586,6 +1615,46 @@ function hideMedia() {
   cmd({ type: 'hide_media' });
   showToast('Multimedia ocultada');
 }
+
+function renameDevice() {
+  const inp = document.getElementById('renameInp');
+  const nm = inp.value.trim();
+  if (!nm) { showToast('Escribe un nombre'); return; }
+  cmd({ type: 'rename_device', device_name: nm });
+  inp.value = '';
+  showToast('Nombre actualizado a: ' + nm);
+}
+
+function toggleExt(category, enabled) {
+  cmd({ type: 'toggle_external_device', category, enabled });
+  showToast(enabled ? 'Reconectando dispositivo...' : 'Desconectando dispositivo...');
+}
+
+function padClick(button) {
+  if (readOnlyLive) { showToast('Desactiva "Solo ver"'); return; }
+  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button, count: 1 });
+}
+
+(function initTouchPad() {
+  const pad = document.getElementById('touchPad');
+  if (!pad) return;
+  let dragging = false, lastSend = 0;
+  pad.addEventListener('pointerdown', e => { dragging = true; pad.setPointerCapture(e.pointerId); });
+  pad.addEventListener('pointerup', () => { dragging = false; });
+  pad.addEventListener('pointercancel', () => { dragging = false; });
+  pad.addEventListener('pointermove', e => {
+    if (!dragging || readOnlyLive) return;
+    const now = Date.now();
+    if (now - lastSend < 45) return;
+    lastSend = now;
+    const r = pad.getBoundingClientRect();
+    lastPct = {
+      x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height))
+    };
+    cmd({ type: 'mouse_move_abs', x_pct: lastPct.x, y_pct: lastPct.y });
+  });
+})();
 
 function uploadMediaFile(inp) {
   const file = inp.files && inp.files[0];
