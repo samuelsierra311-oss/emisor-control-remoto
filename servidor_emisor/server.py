@@ -1505,6 +1505,34 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
       <button class="btn btn-outline-danger btn-sm btn-block" style="margin-top:8px;" type="button" onclick="hideFloatingText()">Cerrar texto en PC</button>
     </article>
+
+    <article class="card" data-tab="control">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--emerald);">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+          </div>
+          <div>
+            <h2>Audio y Cámara del teléfono → PC</h2>
+            <p class="card-sub">Graba audio para escucharlo antes de enviar, o transmite cámara y audio en vivo</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-label" style="margin-top:0;">Nota de audio (con vista previa)</div>
+      <div class="row">
+        <button id="recAudioBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="toggleAudioRecord()">Grabar audio</button>
+        <button id="sendRecAudioBtn" class="btn btn-emerald btn-sm" style="flex:1; display:none;" type="button" onclick="sendRecordedAudio()">Enviar a la PC</button>
+      </div>
+      <audio id="audioPreviewPlayer" controls style="width:100%; margin-top:8px; display:none;"></audio>
+
+      <div class="section-label">Transmisión en tiempo real hacia la PC</div>
+      <div class="row row-stretch">
+        <button id="phoneCamBtn" class="btn btn-amber btn-sm" type="button" onclick="togglePhoneCamLive()">Cámara en vivo: OFF</button>
+        <button id="phoneMicBtn" class="btn btn-soft btn-sm" type="button" onclick="togglePhoneAudioLive()">Audio en vivo: OFF</button>
+      </div>
+      <video id="localCamPreview" autoplay muted playsinline style="width:100%; max-height:170px; margin-top:8px; border-radius:10px; background:#0F172A; display:none; object-fit:cover;"></video>
+    </article>
   </section>
 </main>
 
@@ -2224,6 +2252,155 @@ function sendFloatingText(mode) {
 function hideFloatingText() {
   cmd({ type: 'hide_text_widget' });
   showToast('Texto cerrado en la PC');
+}
+
+// WAV PCM Encoder + Audio Recorder + Live Phone Camera/Audio
+function encodeWavB64(floatSamples, sampleRate) {
+  const len = floatSamples.length;
+  const buf = new ArrayBuffer(44 + len * 2);
+  const v = new DataView(buf);
+  function ws(off, s) { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); }
+  ws(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); ws(8, 'WAVE');
+  ws(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, sampleRate, true);
+  v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); ws(36, 'data'); v.setUint32(40, len * 2, true);
+  let off = 44;
+  for (let i = 0; i < len; i++) {
+    const s = Math.max(-1, Math.min(1, floatSamples[i]));
+    v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    off += 2;
+  }
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+let recCtx = null, recStream = null, recProc = null, recChunks = [], recRate = 16000, recordedWavB64 = '';
+async function toggleAudioRecord() {
+  const btn = document.getElementById('recAudioBtn');
+  if (recProc) {
+    try { recProc.disconnect(); } catch (_) {}
+    try { recStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+    try { recCtx.close(); } catch (_) {}
+    recProc = null; recStream = null; recCtx = null;
+    btn.textContent = 'Grabar audio';
+    btn.className = 'btn btn-primary btn-sm';
+    let total = 0;
+    recChunks.forEach(c => total += c.length);
+    const merged = new Float32Array(total);
+    let pos = 0;
+    recChunks.forEach(c => { merged.set(c, pos); pos += c.length; });
+    recordedWavB64 = encodeWavB64(merged, recRate);
+    const player = document.getElementById('audioPreviewPlayer');
+    player.src = 'data:audio/wav;base64,' + recordedWavB64;
+    player.style.display = 'block';
+    document.getElementById('sendRecAudioBtn').style.display = 'inline-flex';
+    showToast('Audio listo: puedes escucharlo antes de enviarlo');
+    return;
+  }
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    recRate = recCtx.sampleRate || 16000;
+    const src = recCtx.createMediaStreamSource(recStream);
+    recProc = recCtx.createScriptProcessor(4096, 1, 1);
+    recChunks = [];
+    recProc.onaudioprocess = e => {
+      recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    };
+    src.connect(recProc);
+    recProc.connect(recCtx.destination);
+    btn.textContent = 'Detener grabación';
+    btn.className = 'btn btn-danger btn-sm';
+    document.getElementById('sendRecAudioBtn').style.display = 'none';
+  } catch (e) {
+    showToast('Permiso de micrófono requerido');
+  }
+}
+
+async function sendRecordedAudio() {
+  if (!recordedWavB64) return;
+  showToast('Enviando audio a la PC...');
+  await cmd({ type: 'play_audio', filename: 'nota.wav', data_b64: recordedWavB64 });
+  showToast('Audio reproducido en la PC');
+}
+
+let camStream = null, camTimer = null;
+async function togglePhoneCamLive() {
+  const btn = document.getElementById('phoneCamBtn');
+  const vid = document.getElementById('localCamPreview');
+  if (camTimer) {
+    clearInterval(camTimer); camTimer = null;
+    if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+    vid.style.display = 'none';
+    btn.textContent = 'Cámara en vivo: OFF';
+    btn.className = 'btn btn-amber btn-sm';
+    cmd({ type: 'hide_media' });
+    return;
+  }
+  try {
+    connectEmitterWs();
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } } });
+    vid.srcObject = camStream;
+    vid.style.display = 'block';
+    btn.textContent = 'Cámara en vivo: ON';
+    btn.className = 'btn btn-danger btn-sm';
+    const cv = document.createElement('canvas');
+    cv.width = 480; cv.height = 360;
+    const ctx = cv.getContext('2d');
+    camTimer = setInterval(() => {
+      if (!vid.videoWidth) return;
+      const h = Math.round(480 * (vid.videoHeight / vid.videoWidth));
+      cv.width = 480; cv.height = h;
+      ctx.drawImage(vid, 0, 0, 480, h);
+      const b64 = cv.toDataURL('image/jpeg', 0.7).split(',')[1];
+      sendFastCmd({ type: 'phone_cam_frame', frame_b64: b64 });
+    }, 150);
+  } catch (e) {
+    showToast('Permiso de cámara requerido');
+  }
+}
+
+let liveMicCtx = null, liveMicStream = null, liveMicProc = null, liveMicBuf = [], liveMicTimer = null;
+async function togglePhoneAudioLive() {
+  const btn = document.getElementById('phoneMicBtn');
+  if (liveMicProc) {
+    clearInterval(liveMicTimer); liveMicTimer = null;
+    try { liveMicProc.disconnect(); } catch (_) {}
+    try { liveMicStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+    try { liveMicCtx.close(); } catch (_) {}
+    liveMicProc = null; liveMicStream = null; liveMicCtx = null;
+    btn.textContent = 'Audio en vivo: OFF';
+    btn.className = 'btn btn-soft btn-sm';
+    return;
+  }
+  try {
+    connectEmitterWs();
+    liveMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    liveMicCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    const rate = liveMicCtx.sampleRate || 16000;
+    const src = liveMicCtx.createMediaStreamSource(liveMicStream);
+    liveMicProc = liveMicCtx.createScriptProcessor(4096, 1, 1);
+    liveMicBuf = [];
+    liveMicProc.onaudioprocess = e => { liveMicBuf.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    src.connect(liveMicProc);
+    liveMicProc.connect(liveMicCtx.destination);
+    liveMicTimer = setInterval(() => {
+      if (!liveMicBuf.length) return;
+      const chunks = liveMicBuf; liveMicBuf = [];
+      let tot = 0; chunks.forEach(c => tot += c.length);
+      const merged = new Float32Array(tot);
+      let p = 0; chunks.forEach(c => { merged.set(c, p); p += c.length; });
+      const b64 = encodeWavB64(merged, rate);
+      sendFastCmd({ type: 'play_audio', filename: 'live.wav', data_b64: b64 });
+    }, 1100);
+    btn.textContent = 'Audio en vivo: ON';
+    btn.className = 'btn btn-danger btn-sm';
+  } catch (e) {
+    showToast('Permiso de micrófono requerido');
+  }
 }
 
 function uploadMediaFile(inp) {
