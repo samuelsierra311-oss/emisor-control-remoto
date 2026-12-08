@@ -1655,6 +1655,9 @@ let nativeMouseEnabled = true;
 let nativeKeyboardEnabled = true;
 let currentProfile = 'ultra';
 let emitterWs = null;
+let lanBaseUrl = '';
+let lanProbeIp = '';
+let lanLoopTimer = null;
 let lastDevSig = '';
 let lastExtSig = '';
 let lastAppsSig = '';
@@ -1733,9 +1736,52 @@ function connectEmitterWs() {
   } catch (e) {}
 }
 
+async function probeLanForDevice(d) {
+  const ip = d && d.sys_info && d.sys_info.network && d.sys_info.network.local_ip;
+  if (!ip || ip === '127.0.0.1') { lanBaseUrl = ''; return; }
+  if (lanProbeIp === ip && lanBaseUrl) return;
+  lanProbeIp = ip;
+  try {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 850);
+    const r = await fetch(`http://${ip}:8765/api/ping`, { signal: ctrl.signal });
+    clearTimeout(tid);
+    if (r.ok) {
+      if (!lanBaseUrl) showToast('Modo LAN DIRECTA activado (' + ip + ')');
+      lanBaseUrl = `http://${ip}:8765`;
+      startLanFrameLoop();
+      return;
+    }
+  } catch (e) {}
+  lanBaseUrl = '';
+}
+
+function startLanFrameLoop() {
+  if (lanLoopTimer) return;
+  lanLoopTimer = setInterval(async () => {
+    if (!lanBaseUrl || !localLiveActive) return;
+    try {
+      const r = await fetch(lanBaseUrl + '/api/frame', { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
+      if (!r.ok) { lanBaseUrl = ''; return; }
+      const j = await r.json();
+      if (j.ok && j.live && j.frame_jpeg_b64) {
+        document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + j.frame_jpeg_b64;
+      }
+    } catch (e) { lanBaseUrl = ''; }
+  }, 55);
+}
+
 function sendFastCmd(c) {
   const id = document.getElementById('devSel').value;
   if (!id) return;
+  if (lanBaseUrl) {
+    fetch(lanBaseUrl + '/api/command', {
+      method: 'POST',
+      headers: h(),
+      body: JSON.stringify(c)
+    }).catch(() => { lanBaseUrl = ''; });
+    return;
+  }
   if (emitterWs && emitterWs.readyState === 1) {
     try {
       emitterWs.send(JSON.stringify({ event: 'emisor_cmd', device_id: id, command: c }));
@@ -2763,11 +2809,13 @@ function draw() {
   }
   if (d.online) {
     badge.className = 'status-pill online';
-    badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · EN LÍNEA (${esc((d.transport || 'ws').toUpperCase())})</span>`;
+    const modeTag = lanBaseUrl ? 'LAN DIRECTA' : esc((d.transport || 'ws').toUpperCase());
+    badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · EN LÍNEA (${modeTag})</span>`;
   } else {
     badge.className = 'status-pill offline';
     badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · OFFLINE (${d.seconds_ago}s)</span>`;
   }
+  probeLanForDevice(d);
   renderDetails(d.sys_info || {});
   if (d.apps && d.apps.length) {
     const asig = d.apps.map(x => x.name).join('|');
