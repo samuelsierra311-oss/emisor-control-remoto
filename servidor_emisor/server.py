@@ -1236,6 +1236,15 @@ UI_HTML = r"""<!DOCTYPE html>
           <button class="btn btn-soft btn-sm" type="button" onclick="padDoubleClick()">Doble clic</button>
         </div>
       </div>
+
+      <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+        <div class="section-label" style="margin-top:0;">Escritorios virtuales de Windows</div>
+        <div class="row row-stretch">
+          <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('prev')">← Anterior</button>
+          <button class="btn btn-primary btn-sm" type="button" onclick="createDesktop()">+ Nuevo</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('next')">Siguiente →</button>
+        </div>
+      </div>
     </article>
 
     <article class="card">
@@ -1362,19 +1371,6 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
         <button id="kbNativeBtn" class="btn btn-soft btn-sm" type="button" onclick="toggleNativeKeyboard()">Bloquear</button>
       </div>
-
-      <div class="section-label">Escritorios virtuales de Windows</div>
-      <div class="row row-stretch">
-        <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('prev')">← Anterior</button>
-        <button class="btn btn-primary btn-sm" type="button" onclick="createDesktop()">+ Nuevo</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="switchDesktop('next')">Siguiente →</button>
-      </div>
-
-      <div class="section-label">Dispositivos externos (USB / HID)</div>
-      <button class="btn btn-primary btn-sm btn-block" type="button" onclick="detectExternalDevices()">Detectar dispositivos conectados</button>
-      <div id="extDevicesList" style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
-        <div class="kv"><div class="kv-sub">Pulsa "Detectar dispositivos conectados" para ver los periféricos USB/HID actuales.</div></div>
-      </div>
     </article>
 
     <article class="card">
@@ -1433,24 +1429,26 @@ UI_HTML = r"""<!DOCTYPE html>
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
           <div class="seg">
             <button type="button" id="toolDrawBtn" class="active" onclick="setEditorTool('draw')">Lápiz</button>
+            <button type="button" id="toolEraseBtn" onclick="setEditorTool('erase')">Borrador</button>
             <button type="button" id="toolCropBtn" onclick="setEditorTool('crop')">Recortar</button>
           </div>
-          <div class="row" style="gap:5px;">
-            <button type="button" class="color-dot active" style="background:#EF4444;" onclick="setBrushColor('#EF4444', this)"></button>
-            <button type="button" class="color-dot" style="background:#2563EB;" onclick="setBrushColor('#2563EB', this)"></button>
-            <button type="button" class="color-dot" style="background:#10B981;" onclick="setBrushColor('#10B981', this)"></button>
-            <button type="button" class="color-dot" style="background:#F59E0B;" onclick="setBrushColor('#F59E0B', this)"></button>
-            <button type="button" class="color-dot" style="background:#FFFFFF;" onclick="setBrushColor('#FFFFFF', this)"></button>
-            <button type="button" class="color-dot" style="background:#111827;" onclick="setBrushColor('#111827', this)"></button>
-          </div>
+          <button type="button" class="btn btn-soft btn-sm" onclick="undoCanvasDraw()">↶ Deshacer</button>
+        </div>
+        <div class="row" style="gap:5px; margin-bottom:8px;">
+          <button type="button" class="color-dot active" style="background:#EF4444;" onclick="setBrushColor('#EF4444', this)"></button>
+          <button type="button" class="color-dot" style="background:#2563EB;" onclick="setBrushColor('#2563EB', this)"></button>
+          <button type="button" class="color-dot" style="background:#10B981;" onclick="setBrushColor('#10B981', this)"></button>
+          <button type="button" class="color-dot" style="background:#F59E0B;" onclick="setBrushColor('#F59E0B', this)"></button>
+          <button type="button" class="color-dot" style="background:#FFFFFF;" onclick="setBrushColor('#FFFFFF', this)"></button>
+          <button type="button" class="color-dot" style="background:#111827;" onclick="setBrushColor('#111827', this)"></button>
+          <label style="font-size:0.76rem; color:var(--ink-2); font-weight:600; margin-left:auto;">Grosor:
+            <input type="range" id="brushSizeInp" min="2" max="26" value="6" style="width:65px; vertical-align:middle;">
+          </label>
         </div>
         <canvas id="photoCanvas" width="640" height="360"></canvas>
         <div class="row" style="margin-top:8px;">
           <button class="btn btn-amber btn-sm" type="button" id="applyCropBtn" style="display:none;" onclick="applyCanvasCrop()">Aplicar recorte</button>
           <button class="btn btn-soft btn-sm" type="button" onclick="resetEditorImage()">Restaurar original</button>
-          <label style="font-size:0.76rem; color:var(--ink-2); font-weight:600; margin-left:auto;">Grosor:
-            <input type="range" id="brushSizeInp" min="2" max="20" value="5" style="width:65px; vertical-align:middle;">
-          </label>
         </div>
         <div class="row" style="margin-top:8px;">
           <select id="widgetModeSel" class="input" style="flex:1.3;">
@@ -1465,6 +1463,47 @@ UI_HTML = r"""<!DOCTYPE html>
           <button class="btn btn-soft" type="button" onclick="closePhotoEditor()">Cancelar</button>
         </div>
       </div>
+
+      <div id="videoConfigWrap" class="editor-wrap">
+        <div style="font-size:0.84rem; font-weight:700; margin-bottom:6px;" id="videoFileLabel">Video seleccionado</div>
+        <div class="row">
+          <label style="flex:1; font-size:0.76rem; font-weight:600;">Iniciar en segundo:
+            <input type="number" id="vidStartInp" class="input" min="0" value="0">
+          </label>
+          <label style="flex:1; font-size:0.76rem; font-weight:600;">Duración (0=todo):
+            <input type="number" id="vidDurInp" class="input" min="0" value="0">
+          </label>
+        </div>
+        <select id="vidModeSel" class="input" style="margin-top:8px;">
+          <option value="desktop_widget">Widget en escritorio (debajo de ventanas)</option>
+          <option value="fullscreen_timed">Pantalla completa destacada</option>
+        </select>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn btn-primary" style="flex:1;" type="button" onclick="sendSelectedVideo()">Enviar video a la PC</button>
+          <button class="btn btn-soft" type="button" onclick="closeVideoConfig()">Cancelar</button>
+        </div>
+      </div>
+    </article>
+
+    <article class="card" data-tab="control">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--amber);">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/></svg>
+          </div>
+          <div>
+            <h2>Texto flotante y estilo DVD</h2>
+            <p class="card-sub">Muestra un mensaje en una ventana pequeña o rebotando por la pantalla</p>
+          </div>
+        </div>
+      </div>
+      <input class="input" type="text" id="floatTextInp" placeholder="Escribe el texto que aparecerá en la PC..." onkeydown="if(event.key==='Enter'){sendFloatingText('box');}">
+      <div class="row" style="margin-top:8px;">
+        <input type="number" id="floatTextDur" class="input" style="flex:0.7; min-width:100px;" min="0" value="0" placeholder="Seg (0=fijo)">
+        <button class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('box')">Ventana pequeña</button>
+        <button class="btn btn-amber btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('dvd')">Rebotar (DVD)</button>
+      </div>
+      <button class="btn btn-outline-danger btn-sm btn-block" style="margin-top:8px;" type="button" onclick="hideFloatingText()">Cerrar texto en PC</button>
     </article>
   </section>
 </main>
@@ -1764,16 +1803,18 @@ function refreshDetails() {
 }
 
 function toggleNativeMouse() {
+  window._inputCooldownUntil = Date.now() + 3000;
   nativeMouseEnabled = !nativeMouseEnabled;
-  cmd({ type: 'set_native_mouse', enabled: nativeMouseEnabled });
-  updateInputControlsUI({ native_mouse_enabled: nativeMouseEnabled, native_keyboard_enabled: nativeKeyboardEnabled });
+  updateInputControlsUI({ native_mouse_enabled: nativeMouseEnabled, native_keyboard_enabled: nativeKeyboardEnabled }, true);
+  sendFastCmd({ type: 'set_native_mouse', enabled: nativeMouseEnabled });
   showToast(nativeMouseEnabled ? 'Mouse nativo habilitado' : 'Mouse nativo bloqueado');
 }
 
 function toggleNativeKeyboard() {
+  window._inputCooldownUntil = Date.now() + 3000;
   nativeKeyboardEnabled = !nativeKeyboardEnabled;
-  cmd({ type: 'set_native_keyboard', enabled: nativeKeyboardEnabled });
-  updateInputControlsUI({ native_mouse_enabled: nativeMouseEnabled, native_keyboard_enabled: nativeKeyboardEnabled });
+  updateInputControlsUI({ native_mouse_enabled: nativeMouseEnabled, native_keyboard_enabled: nativeKeyboardEnabled }, true);
+  sendFastCmd({ type: 'set_native_keyboard', enabled: nativeKeyboardEnabled });
   showToast(nativeKeyboardEnabled ? 'Teclado nativo habilitado' : 'Teclado nativo bloqueado');
 }
 
@@ -1953,8 +1994,11 @@ function attachRelativeSurface(el, isStage) {
 
 attachRelativeSurface(document.getElementById('touchPad'), false);
 
-// Photo Editor (Pencil Draw + Crop)
+// Photo Editor (Layered Pencil Draw + Eraser + Undo + Crop)
 let edBaseImg = null;
+let edBaseCanvas = document.createElement('canvas');
+let edInkCanvas = document.createElement('canvas');
+let edUndoStack = [];
 let edSnapshotImg = null;
 let edTool = 'draw';
 let edColor = '#EF4444';
@@ -1962,19 +2006,46 @@ let edDrawing = false;
 let edStartX = 0, edStartY = 0;
 let cropRect = null;
 let edFileName = 'foto_editada.jpg';
+let pendingVideoData = null;
 
 function setEditorTool(t) {
   edTool = t;
   document.getElementById('toolDrawBtn').classList.toggle('active', t === 'draw');
+  document.getElementById('toolEraseBtn').classList.toggle('active', t === 'erase');
   document.getElementById('toolCropBtn').classList.toggle('active', t === 'crop');
   document.getElementById('applyCropBtn').style.display = t === 'crop' ? 'inline-flex' : 'none';
   cropRect = null;
+  renderCompositeCanvas();
 }
 
 function setBrushColor(c, btn) {
   edColor = c;
   document.querySelectorAll('.color-dot').forEach(b => b.classList.remove('active'));
   if (btn) btn.classList.add('active');
+  if (edTool === 'erase') setEditorTool('draw');
+}
+
+function pushUndoSnapshot() {
+  try {
+    const ctx = edInkCanvas.getContext('2d');
+    edUndoStack.push(ctx.getImageData(0, 0, edInkCanvas.width, edInkCanvas.height));
+    if (edUndoStack.length > 25) edUndoStack.shift();
+  } catch (e) {}
+}
+
+function undoCanvasDraw() {
+  if (!edUndoStack.length) { showToast('Nada para deshacer'); return; }
+  const prev = edUndoStack.pop();
+  edInkCanvas.getContext('2d').putImageData(prev, 0, 0);
+  renderCompositeCanvas();
+}
+
+function renderCompositeCanvas() {
+  const cv = document.getElementById('photoCanvas');
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(edBaseCanvas, 0, 0);
+  ctx.drawImage(edInkCanvas, 0, 0);
 }
 
 function loadImgIntoCanvas(imgObj) {
@@ -1984,9 +2055,12 @@ function loadImgIntoCanvas(imgObj) {
   let h = imgObj.naturalHeight || imgObj.height || 360;
   if (w > maxW) { h = Math.round(h * (maxW / w)); w = maxW; }
   cv.width = w; cv.height = h;
-  const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, w, h);
-  ctx.drawImage(imgObj, 0, 0, w, h);
+  edBaseCanvas.width = w; edBaseCanvas.height = h;
+  edInkCanvas.width = w; edInkCanvas.height = h;
+  edBaseCanvas.getContext('2d').drawImage(imgObj, 0, 0, w, h);
+  edInkCanvas.getContext('2d').clearRect(0, 0, w, h);
+  edUndoStack = [];
+  renderCompositeCanvas();
 }
 
 function resetEditorImage() {
@@ -2000,6 +2074,7 @@ function resetEditorImage() {
 function closePhotoEditor() {
   document.getElementById('photoEditorWrap').style.display = 'none';
   edBaseImg = null;
+  edUndoStack = [];
 }
 
 (function initPhotoCanvas() {
@@ -2018,26 +2093,43 @@ function closePhotoEditor() {
     try { cv.setPointerCapture(e.pointerId); } catch (_) {}
     const p = toCvCoords(e);
     edStartX = p.x; edStartY = p.y;
-    const ctx = cv.getContext('2d');
-    if (edTool === 'draw') {
-      ctx.beginPath();
-      ctx.moveTo(p.x, p.y);
-      ctx.strokeStyle = edColor;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = parseFloat(document.getElementById('brushSizeInp').value || '5') * (cv.width / 500);
+    if (edTool === 'draw' || edTool === 'erase') {
+      pushUndoSnapshot();
+      const ictx = edInkCanvas.getContext('2d');
+      ictx.save();
+      ictx.globalCompositeOperation = edTool === 'erase' ? 'destination-out' : 'source-over';
+      ictx.beginPath();
+      ictx.moveTo(p.x, p.y);
+      ictx.strokeStyle = edColor;
+      ictx.lineCap = 'round';
+      ictx.lineJoin = 'round';
+      ictx.lineWidth = parseFloat(document.getElementById('brushSizeInp').value || '6') * (cv.width / 460) * (edTool === 'erase' ? 1.8 : 1);
+      ictx.lineTo(p.x + 0.01, p.y + 0.01);
+      ictx.stroke();
+      ictx.restore();
+      renderCompositeCanvas();
     } else {
-      edSnapshotImg = ctx.getImageData(0, 0, cv.width, cv.height);
+      renderCompositeCanvas();
+      edSnapshotImg = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height);
     }
   });
   cv.addEventListener('pointermove', e => {
     if (!edDrawing) return;
     const p = toCvCoords(e);
-    const ctx = cv.getContext('2d');
-    if (edTool === 'draw') {
-      ctx.lineTo(p.x, p.y);
-      ctx.stroke();
+    if (edTool === 'draw' || edTool === 'erase') {
+      const ictx = edInkCanvas.getContext('2d');
+      ictx.save();
+      ictx.globalCompositeOperation = edTool === 'erase' ? 'destination-out' : 'source-over';
+      ictx.strokeStyle = edColor;
+      ictx.lineCap = 'round';
+      ictx.lineJoin = 'round';
+      ictx.lineWidth = parseFloat(document.getElementById('brushSizeInp').value || '6') * (cv.width / 460) * (edTool === 'erase' ? 1.8 : 1);
+      ictx.lineTo(p.x, p.y);
+      ictx.stroke();
+      ictx.restore();
+      renderCompositeCanvas();
     } else if (edSnapshotImg) {
+      const ctx = cv.getContext('2d');
       ctx.putImageData(edSnapshotImg, 0, 0);
       const rx = Math.min(edStartX, p.x), ry = Math.min(edStartY, p.y);
       const rw = Math.abs(p.x - edStartX), rh = Math.abs(p.y - edStartY);
@@ -2057,27 +2149,30 @@ function closePhotoEditor() {
 
 function applyCanvasCrop() {
   const cv = document.getElementById('photoCanvas');
-  const ctx = cv.getContext('2d');
   if (!cropRect || cropRect.w < 16 || cropRect.h < 16) {
     showToast('Arrastra un área sobre la imagen para recortar');
     return;
   }
-  if (edSnapshotImg) ctx.putImageData(edSnapshotImg, 0, 0);
-  const cut = ctx.getImageData(Math.round(cropRect.x), Math.round(cropRect.y), Math.round(cropRect.w), Math.round(cropRect.h));
-  cv.width = cut.width;
-  cv.height = cut.height;
-  ctx.putImageData(cut, 0, 0);
+  const rx = Math.round(cropRect.x), ry = Math.round(cropRect.y);
+  const rw = Math.round(cropRect.w), rh = Math.round(cropRect.h);
+  const bCut = edBaseCanvas.getContext('2d').getImageData(rx, ry, rw, rh);
+  const iCut = edInkCanvas.getContext('2d').getImageData(rx, ry, rw, rh);
+  cv.width = rw; cv.height = rh;
+  edBaseCanvas.width = rw; edBaseCanvas.height = rh;
+  edInkCanvas.width = rw; edInkCanvas.height = rh;
+  edBaseCanvas.getContext('2d').putImageData(bCut, 0, 0);
+  edInkCanvas.getContext('2d').putImageData(iCut, 0, 0);
+  edUndoStack = [];
   edSnapshotImg = null;
   cropRect = null;
+  renderCompositeCanvas();
   setEditorTool('draw');
   showToast('Recorte aplicado');
 }
 
 async function sendEditedPhoto() {
+  renderCompositeCanvas();
   const cv = document.getElementById('photoCanvas');
-  if (edTool === 'crop' && edSnapshotImg) {
-    cv.getContext('2d').putImageData(edSnapshotImg, 0, 0);
-  }
   const dataUrl = cv.toDataURL('image/jpeg', 0.9);
   const b64 = dataUrl.split(',')[1];
   const mode = document.getElementById('widgetModeSel').value;
@@ -2094,6 +2189,43 @@ async function sendEditedPhoto() {
   showToast('Foto mostrada en la PC');
 }
 
+function closeVideoConfig() {
+  document.getElementById('videoConfigWrap').style.display = 'none';
+  pendingVideoData = null;
+}
+
+async function sendSelectedVideo() {
+  if (!pendingVideoData) return;
+  const startSec = Math.max(0, parseFloat(document.getElementById('vidStartInp').value || '0') || 0);
+  const durSec = Math.max(0, parseInt(document.getElementById('vidDurInp').value || '0', 10) || 0);
+  const mode = document.getElementById('vidModeSel').value;
+  showToast('Enviando video a la PC...');
+  await cmd({
+    type: 'show_media',
+    filename: pendingVideoData.name,
+    mime: pendingVideoData.mime,
+    data_b64: pendingVideoData.b64,
+    widget_mode: mode,
+    start_sec: startSec,
+    duration_sec: durSec
+  });
+  showToast('Video mostrado en la PC');
+  closeVideoConfig();
+}
+
+function sendFloatingText(mode) {
+  const txt = document.getElementById('floatTextInp').value.trim();
+  if (!txt) { showToast('Escribe un texto primero'); return; }
+  const dur = Math.max(0, parseInt(document.getElementById('floatTextDur').value || '0', 10) || 0);
+  cmd({ type: 'show_text_widget', text: txt, mode: mode, duration_sec: dur });
+  showToast(mode === 'dvd' ? 'Texto DVD enviado' : 'Texto flotante enviado');
+}
+
+function hideFloatingText() {
+  cmd({ type: 'hide_text_widget' });
+  showToast('Texto cerrado en la PC');
+}
+
 function uploadMediaFile(inp) {
   const file = inp.files && inp.files[0];
   if (!file) return;
@@ -2106,6 +2238,7 @@ function uploadMediaFile(inp) {
   reader.onload = async () => {
     const res = String(reader.result || '');
     if ((file.type || '').startsWith('image/')) {
+      closeVideoConfig();
       edFileName = (file.name || 'foto').replace(/\.[^.]+$/, '') + '.jpg';
       const img = new Image();
       img.onload = () => {
@@ -2116,18 +2249,20 @@ function uploadMediaFile(inp) {
       };
       img.src = res;
     } else {
+      closePhotoEditor();
       const b64 = res.includes(',') ? res.split(',')[1] : res;
-      showToast('Enviando video a la PC...');
-      await cmd({ type: 'show_media', filename: file.name, mime: file.type || '', data_b64: b64 });
-      showToast('Video enviado a la PC');
+      pendingVideoData = { name: file.name || 'video.mp4', mime: file.type || 'video/mp4', b64 };
+      document.getElementById('videoFileLabel').textContent = 'Video: ' + (file.name || 'video.mp4');
+      document.getElementById('videoConfigWrap').style.display = 'block';
     }
     inp.value = '';
   };
   reader.readAsDataURL(file);
 }
 
-function updateInputControlsUI(inp) {
+function updateInputControlsUI(inp, force) {
   if (!inp) return;
+  if (!force && window._inputCooldownUntil && Date.now() < window._inputCooldownUntil) return;
   if (typeof inp.native_mouse_enabled === 'boolean') nativeMouseEnabled = inp.native_mouse_enabled;
   if (typeof inp.native_keyboard_enabled === 'boolean') nativeKeyboardEnabled = inp.native_keyboard_enabled;
 
@@ -2189,9 +2324,9 @@ function renderDetails(info) {
       sub: scr.monitors ? `${scr.monitors} monitor(es)` : ''
     },
     {
-      label: 'Red',
-      val: net.local_ip || 'N/D',
-      sub: net.public_ip ? `Pública: ${net.public_ip}` : (net.connection_type || '')
+      label: 'Red / Wi-Fi',
+      val: net.wifi_ssid ? `Wi-Fi: ${net.wifi_ssid}` : (net.local_ip || 'N/D'),
+      sub: `${net.local_ip || ''}${net.public_ip ? ' · Pública: ' + net.public_ip : ''}${net.wifi_signal ? ' · Señal: ' + net.wifi_signal : ''}`
     },
     {
       label: 'Batería',
@@ -2232,7 +2367,6 @@ function draw() {
     badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · OFFLINE (${d.seconds_ago}s)</span>`;
   }
   renderDetails(d.sys_info || {});
-  renderExternalDevices(d.external_devices || []);
   if (localLiveActive && d.live_view_enabled && d.frame_jpeg_b64) {
     document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + d.frame_jpeg_b64;
   }
