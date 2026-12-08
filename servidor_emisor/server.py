@@ -2517,6 +2517,7 @@ async function toggleAudioRecord() {
   try {
     recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    if (recCtx.state === 'suspended') await recCtx.resume();
     recRate = recCtx.sampleRate || 16000;
     const src = recCtx.createMediaStreamSource(recStream);
     recProc = recCtx.createScriptProcessor(4096, 1, 1);
@@ -2603,6 +2604,7 @@ async function togglePhoneAudioLive() {
     connectEmitterWs();
     liveMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     liveMicCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    if (liveMicCtx.state === 'suspended') await liveMicCtx.resume();
     const rate = liveMicCtx.sampleRate || 16000;
     const src = liveMicCtx.createMediaStreamSource(liveMicStream);
     liveMicProc = liveMicCtx.createScriptProcessor(4096, 1, 1);
