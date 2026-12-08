@@ -1409,17 +1409,45 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="danger-zone">
-        <div class="section-label" style="margin-top:0;">Actualizar receptor (hola.exe)</div>
-        <div class="row" style="margin-bottom:8px;">
-          <input class="input" type="text" id="updateUrlInp" style="flex:1;" placeholder="URL directa de hola.exe (ej: https://.../hola.exe)">
-          <button class="btn btn-primary btn-sm" type="button" onclick="updateReceptorRemote()">Actualizar hola.exe</button>
-        </div>
+        <button class="btn btn-primary btn-block" style="margin-bottom:8px;" type="button" onclick="updateReceptorRemote()">
+          Actualizar hola.exe en la PC (automático)
+        </button>
         <button class="btn btn-outline-danger btn-block" type="button" onclick="stopReceptor()">
           Apagar receptor en la PC (solo desde emisor)
         </button>
         <button class="btn btn-danger btn-block" style="margin-top:8px;" type="button" onclick="uninstallReceptor()">
           Desinstalar receptor de la PC
         </button>
+      </div>
+    </article>
+
+    <article class="card" data-tab="control">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--primary);">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          </div>
+          <div>
+            <h2>Volumen, Brillo y Pantalla PC</h2>
+            <p class="card-sub">Control de audio, brillo y encendido de pantalla física</p>
+          </div>
+        </div>
+      </div>
+      <div class="section-label" style="margin-top:0;">Volumen</div>
+      <div class="row row-stretch">
+        <button class="btn btn-soft btn-sm" type="button" onclick="sendVol('down')">Bajar -</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="sendVol('mute')">Silenciar</button>
+        <button class="btn btn-primary btn-sm" type="button" onclick="sendVol('up')">Subir +</button>
+      </div>
+      <div class="section-label">Brillo de pantalla</div>
+      <div class="row">
+        <input type="range" id="brightRange" min="10" max="100" value="70" style="flex:1;" onchange="sendBrightness(this.value)">
+        <span id="brightValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">70%</span>
+      </div>
+      <div class="section-label">Pantalla física de la PC</div>
+      <div class="row row-stretch">
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="setMonitorPower(false)">Apagar pantalla PC</button>
+        <button class="btn btn-emerald btn-sm" type="button" onclick="setMonitorPower(true)">Encender pantalla PC</button>
       </div>
     </article>
 
@@ -1461,7 +1489,9 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="row" style="margin-top:8px;">
         <input type="file" id="mediaFileInp" accept="image/*,video/*" style="display:none;" onchange="uploadMediaFile(this)">
-        <button class="btn btn-emerald btn-block" type="button" onclick="document.getElementById('mediaFileInp').click()">Elegir foto o video de galería (con editor)</button>
+        <input type="file" id="mediaCapInp" accept="image/*,video/*" capture="environment" style="display:none;" onchange="uploadMediaFile(this)">
+        <button class="btn btn-emerald" style="flex:1;" type="button" onclick="document.getElementById('mediaFileInp').click()">Galería</button>
+        <button class="btn btn-amber" style="flex:1;" type="button" onclick="document.getElementById('mediaCapInp').click()">Grabar / Foto ahora</button>
       </div>
 
       <div id="photoEditorWrap" class="editor-wrap">
@@ -1568,6 +1598,7 @@ UI_HTML = r"""<!DOCTYPE html>
       <div class="section-label">Transmisión en tiempo real hacia la PC</div>
       <div class="row row-stretch">
         <button id="phoneCamBtn" class="btn btn-amber btn-sm" type="button" onclick="togglePhoneCamLive()">Cámara en vivo: OFF</button>
+        <button id="flipCamBtn" class="btn btn-soft btn-sm" type="button" onclick="flipPhoneCam()">Cambiar cámara</button>
         <button id="phoneMicBtn" class="btn btn-soft btn-sm" type="button" onclick="togglePhoneAudioLive()">Audio en vivo: OFF</button>
       </div>
       <video id="localCamPreview" autoplay muted playsinline style="width:100%; max-height:170px; margin-top:8px; border-radius:10px; background:#0F172A; display:none; object-fit:cover;"></video>
@@ -2012,16 +2043,26 @@ function uninstallReceptor() {
 }
 
 function updateReceptorRemote() {
-  const inp = document.getElementById('updateUrlInp');
-  const url = (inp.value || '').trim();
-  if (!url || !url.startsWith('http')) {
-    showToast('Ingresa una URL HTTP/HTTPS válida de hola.exe');
-    return;
+  const autoUrl = 'https://github.com/samuelsierra311-oss/emisor-control-remoto/releases/latest/download/hola.exe';
+  if (confirm('¿Actualizar hola.exe automáticamente en la PC a la última versión?')) {
+    cmd({ type: 'update_receptor', download_url: autoUrl });
+    showToast('Actualizando hola.exe en la PC...');
   }
-  if (confirm('¿Actualizar hola.exe en la PC desde:\n' + url + '?')) {
-    cmd({ type: 'update_receptor', download_url: url });
-    showToast('Actualización enviada a la PC');
-  }
+}
+
+function sendVol(action) {
+  sendFastCmd({ type: 'set_volume', action });
+  showToast('Volumen: ' + action);
+}
+
+function sendBrightness(val) {
+  document.getElementById('brightValLbl').textContent = val + '%';
+  sendFastCmd({ type: 'set_brightness', level: parseInt(val, 10) });
+}
+
+function setMonitorPower(on) {
+  cmd({ type: 'set_monitor_power', on });
+  showToast(on ? 'Encendiendo pantalla PC...' : 'Apagando pantalla PC...');
 }
 
 function loadPcApps() {
@@ -2500,7 +2541,16 @@ async function sendRecordedAudio() {
   showToast('Audio reproducido en la PC');
 }
 
-let camStream = null, camTimer = null;
+let camStream = null, camTimer = null, camFacing = 'environment';
+async function flipPhoneCam() {
+  camFacing = camFacing === 'environment' ? 'user' : 'environment';
+  showToast(camFacing === 'user' ? 'Cámara frontal' : 'Cámara trasera');
+  if (camTimer) {
+    await togglePhoneCamLive();
+    await togglePhoneCamLive();
+  }
+}
+
 async function togglePhoneCamLive() {
   const btn = document.getElementById('phoneCamBtn');
   const vid = document.getElementById('localCamPreview');
@@ -2515,7 +2565,7 @@ async function togglePhoneCamLive() {
   }
   try {
     connectEmitterWs();
-    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } } });
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: camFacing, width: { ideal: 640 }, height: { ideal: 480 } } });
     vid.srcObject = camStream;
     vid.style.display = 'block';
     btn.textContent = 'Cámara en vivo: ON';
