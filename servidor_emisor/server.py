@@ -173,6 +173,12 @@ def ws_endpoint(ws):
                 dev_id = msg.get("device_id") or registered_id
                 if dev_id:
                     _upsert_device(dev_id, msg, from_ws=True)
+            elif ev == "external_devices":
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    with lock:
+                        if dev_id in devices:
+                            devices[dev_id]["external_devices"] = msg.get("items", [])
     except Exception:
         pass
     finally:
@@ -210,6 +216,7 @@ def list_devices():
                 "live_view_enabled": bool(d.get("live_view_enabled", False)),
                 "screen": d.get("screen", [1920, 1080]),
                 "sys_info": d.get("sys_info", {}),
+                "external_devices": d.get("external_devices", []),
                 "frame_jpeg_b64": d.get("frame_jpeg_b64") if d.get("live_view_enabled") else None,
             })
         logs_copy = list(audit_logs[-35:])
@@ -1261,15 +1268,9 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="section-label">Dispositivos externos (USB / HID)</div>
-      <div class="power-grid">
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('ext_mouse', false)">Desconectar Mouse ext.</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('ext_mouse', true)">Reconectar Mouse ext.</button>
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('ext_keyboard', false)">Desconectar Teclado ext.</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('ext_keyboard', true)">Reconectar Teclado ext.</button>
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('usb_storage', false)">Desconectar Pendrives</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('usb_storage', true)">Reconectar Pendrives</button>
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="toggleExt('usb_net', false)">Desconectar Wi-Fi USB</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="toggleExt('usb_net', true)">Reconectar Wi-Fi USB</button>
+      <button class="btn btn-primary btn-sm btn-block" type="button" onclick="detectExternalDevices()">Detectar dispositivos conectados</button>
+      <div id="extDevicesList" style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
+        <div class="kv"><div class="kv-sub">Pulsa "Detectar dispositivos conectados" para ver los periféricos USB/HID actuales.</div></div>
       </div>
     </article>
 
@@ -1625,9 +1626,38 @@ function renameDevice() {
   showToast('Nombre actualizado a: ' + nm);
 }
 
-function toggleExt(category, enabled) {
-  cmd({ type: 'toggle_external_device', category, enabled });
-  showToast(enabled ? 'Reconectando dispositivo...' : 'Desconectando dispositivo...');
+function toggleExt(instanceId, enabled) {
+  cmd({ type: 'toggle_external_device', instance_id: instanceId, enabled });
+  showToast(enabled ? 'Activando dispositivo...' : 'Desactivando dispositivo...');
+  setTimeout(detectExternalDevices, 1800);
+}
+
+function detectExternalDevices() {
+  cmd({ type: 'list_external_devices' });
+  showToast('Buscando dispositivos conectados...');
+}
+
+function renderExternalDevices(items) {
+  const box = document.getElementById('extDevicesList');
+  if (!box) return;
+  if (!items || !items.length) {
+    box.innerHTML = '<div class="kv"><div class="kv-sub">Sin dispositivos externos detectados aún.</div></div>';
+    return;
+  }
+  box.innerHTML = items.map(it => {
+    const isOk = String(it.status || '').toUpperCase() === 'OK';
+    const nextEn = !isOk;
+    const btnCls = isOk ? 'btn-outline-danger' : 'btn-emerald';
+    const btnTxt = isOk ? 'Desactivar' : 'Activar';
+    const iid = esc(it.instance_id || '');
+    return `<div class="toggle-tile" style="margin-bottom:0;">
+      <div class="toggle-info">
+        <strong>${esc(it.name || 'Dispositivo')}</strong>
+        <span>${esc(it.cls || '')} · ${isOk ? 'Activo' : 'Desactivado'}</span>
+      </div>
+      <button class="btn ${btnCls} btn-sm" type="button" onclick="toggleExt('${iid}', ${nextEn})">${btnTxt}</button>
+    </div>`;
+  }).join('');
 }
 
 function padClick(button) {
@@ -1782,6 +1812,7 @@ function draw() {
     badge.innerHTML = `<span class="dot"></span><span>${esc(d.device_name)} · OFFLINE (${d.seconds_ago}s)</span>`;
   }
   renderDetails(d.sys_info || {});
+  renderExternalDevices(d.external_devices || []);
   if (localLiveActive && d.live_view_enabled && d.frame_jpeg_b64) {
     document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + d.frame_jpeg_b64;
   }
