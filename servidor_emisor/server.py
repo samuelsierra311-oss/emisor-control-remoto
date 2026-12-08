@@ -80,6 +80,7 @@ rotator = KeyRotator5(DEFAULT_AI_KEYS)
 lock = threading.Lock()
 devices = {}
 receptor_sockets = {}
+emitter_sockets = set()
 command_queues = {}
 audit_logs = []
 
@@ -122,6 +123,7 @@ def _upsert_device(dev_id, data, from_ws=False):
             "live_view_enabled": bool(live_enabled),
             "screen": data.get("screen") or prev.get("screen", [1920, 1080]),
             "sys_info": data.get("sys_info") or prev.get("sys_info", {}),
+            "external_devices": data.get("external_devices", prev.get("external_devices", [])),
             "frame_jpeg_b64": frame,
             "transport": "websocket" if from_ws else prev.get("transport", "http"),
             "last_seen": time.time(),
@@ -147,6 +149,7 @@ def _dispatch_command(dev_id, cmd):
 @sock.route("/ws")
 def ws_endpoint(ws):
     registered_id = None
+    is_emitter = False
     try:
         while True:
             raw = ws.receive()
@@ -154,7 +157,18 @@ def ws_endpoint(ws):
                 break
             msg = json.loads(raw)
             ev = msg.get("event")
-            if ev in ("register_receptor", "heartbeat"):
+            if ev == "register_emisor":
+                if not authorized_token(msg.get("token", "")):
+                    break
+                is_emitter = True
+                with lock:
+                    emitter_sockets.add(ws)
+            elif ev == "emisor_cmd" and is_emitter:
+                dev_id = msg.get("device_id")
+                cmd_obj = msg.get("command") or {}
+                if dev_id and cmd_obj.get("type"):
+                    _dispatch_command(dev_id, cmd_obj)
+            elif ev in ("register_receptor", "heartbeat"):
                 if ev == "register_receptor" and not authorized_token(msg.get("token", "")):
                     break
                 dev_id = msg.get("device_id") or registered_id
@@ -163,7 +177,21 @@ def ws_endpoint(ws):
                     with lock:
                         receptor_sockets[dev_id] = ws
                         pending = command_queues.pop(dev_id, [])
+                        em_Snapshot = list(emitter_sockets)
                     _upsert_device(dev_id, msg, from_ws=True)
+                    fb64 = msg.get("frame_jpeg_b64")
+                    if fb64 and msg.get("live_view_enabled") and em_Snapshot:
+                        frame_pkt = json.dumps({"event": "frame", "device_id": dev_id, "frame_jpeg_b64": fb64})
+                        dead = []
+                        for ews in em_Snapshot:
+                            try:
+                                ews.send(frame_pkt)
+                            except Exception:
+                                dead.append(ews)
+                        if dead:
+                            with lock:
+                                for dws in dead:
+                                    emitter_sockets.discard(dws)
                     for cmd in pending:
                         try:
                             ws.send(json.dumps({"event": "command", "command": cmd}))
@@ -182,10 +210,11 @@ def ws_endpoint(ws):
     except Exception:
         pass
     finally:
-        if registered_id:
-            with lock:
-                if receptor_sockets.get(registered_id) is ws:
-                    receptor_sockets.pop(registered_id, None)
+        with lock:
+            if is_emitter:
+                emitter_sockets.discard(ws)
+            if registered_id and receptor_sockets.get(registered_id) is ws:
+                receptor_sockets.pop(registered_id, None)
 
 
 @app.route("/api/receptor/heartbeat", methods=["POST"])
@@ -694,6 +723,69 @@ UI_HTML = r"""<!DOCTYPE html>
     cursor: crosshair;
   }
   #screenStage.readonly { cursor: default; }
+  #screenStage.fs-mode {
+    position: fixed !important;
+    inset: 0 !important;
+    z-index: 9999 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    border-radius: 0 !important;
+    border: none !important;
+    background: #000 !important;
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+  }
+  #screenStage.fs-mode #screenImg {
+    width: 100vw;
+    height: 100vh;
+    max-height: 100vh;
+    object-fit: contain;
+    background: #000;
+  }
+  .fs-exit-btn {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 10;
+    background: rgba(15, 23, 42, 0.82);
+    color: #FFF;
+    border: 1px solid rgba(255,255,255,0.22);
+    border-radius: 999px;
+    padding: 6px 13px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: none;
+  }
+  #screenStage.fs-mode .fs-exit-btn { display: inline-flex; }
+  .editor-wrap {
+    display: none;
+    margin-top: 10px;
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--surface-soft);
+    border: 1px solid var(--border-strong);
+  }
+  #photoCanvas {
+    width: 100%;
+    max-height: 280px;
+    background: #111827;
+    border-radius: 8px;
+    display: block;
+    touch-action: none;
+    cursor: crosshair;
+  }
+  .color-dot {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid #FFF;
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.25);
+    cursor: pointer;
+    padding: 0;
+  }
+  .color-dot.active { box-shadow: 0 0 0 2.5px var(--primary); }
   #screenImg {
     width: 100%;
     display: block;
@@ -1076,8 +1168,9 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="seg" role="group" aria-label="Calidad de video">
           <button type="button" id="profLow" onclick="setProfile('low')">Baja</button>
-          <button type="button" id="profBal" class="active" onclick="setProfile('balanced')">Media</button>
+          <button type="button" id="profBal" onclick="setProfile('balanced')">Media</button>
           <button type="button" id="profHigh" onclick="setProfile('high')">Alta</button>
+          <button type="button" id="profUltra" class="active" onclick="setProfile('ultra')">Ultra</button>
         </div>
       </div>
 
@@ -1088,6 +1181,9 @@ UI_HTML = r"""<!DOCTYPE html>
         </button>
         <button id="readOnlyBtn" class="btn btn-soft" type="button" onclick="toggleReadOnly()">
           Modo control: ACTIVO
+        </button>
+        <button id="fsBtn" class="btn btn-primary btn-sm" type="button" onclick="toggleFullScreenStage()">
+          Pantalla completa
         </button>
       </div>
 
@@ -1100,7 +1196,8 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div id="screenStage">
-        <span id="stageBadge" class="stage-badge">EN VIVO · CONTROL ACTIVO</span>
+        <span id="stageBadge" class="stage-badge">EN VIVO · DESLIZA=MOVER · TOQUE=IZQ · MANTENER=DER</span>
+        <button type="button" class="fs-exit-btn" onclick="exitFullScreenStage(event)">Salir pantalla completa ✕</button>
         <img id="screenImg" alt="Pantalla remota en vivo" draggable="false">
       </div>
 
@@ -1124,13 +1221,19 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
-        <div class="section-label" style="margin-top:0;">Pad táctil del mouse</div>
-        <div id="touchPad" style="height:120px; border-radius:12px; background:var(--surface-soft); border:1.5px dashed var(--border-strong); display:grid; place-items:center; color:var(--muted); font-size:0.82rem; font-weight:600; touch-action:none; user-select:none; cursor:crosshair;">
-          Desliza aquí para mover el mouse en la PC
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <div class="section-label" style="margin:0;">Pad táctil relativo (estilo laptop)</div>
+          <label style="font-size:0.75rem; color:var(--muted); font-weight:600;">Velocidad:
+            <input type="range" id="padSens" min="0.8" max="3.5" step="0.2" value="1.8" style="vertical-align:middle; width:75px;">
+          </label>
+        </div>
+        <div id="touchPad" style="height:130px; border-radius:12px; background:var(--surface-soft); border:1.5px dashed var(--border-strong); display:grid; place-items:center; text-align:center; padding:8px; color:var(--muted); font-size:0.8rem; font-weight:600; touch-action:none; user-select:none; cursor:crosshair;">
+          Desliza desde cualquier punto para mover el cursor · 1 toque = Clic izq · Mantener = Clic der
         </div>
         <div class="row row-stretch" style="margin-top:8px;">
           <button class="btn btn-soft btn-sm" type="button" onclick="padClick('left')">Clic izquierdo</button>
           <button class="btn btn-soft btn-sm" type="button" onclick="padClick('right')">Clic derecho</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="padDoubleClick()">Doble clic</button>
         </div>
       </div>
     </article>
@@ -1318,12 +1421,49 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="row">
         <input class="input" type="text" id="mediaUrlInp" style="flex:1;" placeholder="https://... (imagen o video)" onkeydown="if(event.key==='Enter'){showMedia();}">
-        <button class="btn btn-primary" type="button" onclick="showMedia()">Mostrar</button>
-        <button class="btn btn-soft" type="button" onclick="hideMedia()">Ocultar</button>
+        <button class="btn btn-primary" type="button" onclick="showMedia()">Mostrar URL</button>
+        <button class="btn btn-outline-danger" type="button" onclick="hideMedia()">Cerrar en PC</button>
       </div>
       <div class="row" style="margin-top:8px;">
         <input type="file" id="mediaFileInp" accept="image/*,video/*" style="display:none;" onchange="uploadMediaFile(this)">
-        <button class="btn btn-emerald btn-block" type="button" onclick="document.getElementById('mediaFileInp').click()">Elegir foto o video de galería</button>
+        <button class="btn btn-emerald btn-block" type="button" onclick="document.getElementById('mediaFileInp').click()">Elegir foto o video de galería (con editor)</button>
+      </div>
+
+      <div id="photoEditorWrap" class="editor-wrap">
+        <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+          <div class="seg">
+            <button type="button" id="toolDrawBtn" class="active" onclick="setEditorTool('draw')">Lápiz</button>
+            <button type="button" id="toolCropBtn" onclick="setEditorTool('crop')">Recortar</button>
+          </div>
+          <div class="row" style="gap:5px;">
+            <button type="button" class="color-dot active" style="background:#EF4444;" onclick="setBrushColor('#EF4444', this)"></button>
+            <button type="button" class="color-dot" style="background:#2563EB;" onclick="setBrushColor('#2563EB', this)"></button>
+            <button type="button" class="color-dot" style="background:#10B981;" onclick="setBrushColor('#10B981', this)"></button>
+            <button type="button" class="color-dot" style="background:#F59E0B;" onclick="setBrushColor('#F59E0B', this)"></button>
+            <button type="button" class="color-dot" style="background:#FFFFFF;" onclick="setBrushColor('#FFFFFF', this)"></button>
+            <button type="button" class="color-dot" style="background:#111827;" onclick="setBrushColor('#111827', this)"></button>
+          </div>
+        </div>
+        <canvas id="photoCanvas" width="640" height="360"></canvas>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn btn-amber btn-sm" type="button" id="applyCropBtn" style="display:none;" onclick="applyCanvasCrop()">Aplicar recorte</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetEditorImage()">Restaurar original</button>
+          <label style="font-size:0.76rem; color:var(--ink-2); font-weight:600; margin-left:auto;">Grosor:
+            <input type="range" id="brushSizeInp" min="2" max="20" value="5" style="width:65px; vertical-align:middle;">
+          </label>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <select id="widgetModeSel" class="input" style="flex:1.3;">
+            <option value="desktop_widget">Widget en escritorio (debajo de ventanas)</option>
+            <option value="fullscreen_timed">Pantalla completa destacada</option>
+          </select>
+          <input type="number" id="widgetDurationInp" class="input" style="flex:0.7; min-width:95px;" min="0" max="3600" value="0" placeholder="Seg (0=fijo)" title="0 = hasta cerrar desde emisor">
+        </div>
+        <div style="font-size:0.73rem; color:var(--muted); margin-top:4px;">Segundos: <b>0</b> = queda visible hasta que pulses "Cerrar en PC" (o escribe ej. <b>10</b> para 10 s).</div>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn btn-primary" style="flex:1;" type="button" onclick="sendEditedPhoto()">Enviar foto a la PC</button>
+          <button class="btn btn-soft" type="button" onclick="closePhotoEditor()">Cancelar</button>
+        </div>
       </div>
     </article>
   </section>
@@ -1339,7 +1479,45 @@ let readOnlyLive = false;
 let keysLoaded = false;
 let nativeMouseEnabled = true;
 let nativeKeyboardEnabled = true;
-let currentProfile = 'balanced';
+let currentProfile = 'ultra';
+let emitterWs = null;
+let lastDevSig = '';
+let lastExtSig = '';
+
+function connectEmitterWs() {
+  const t = tok.value.trim();
+  if (!t) return;
+  try {
+    if (emitterWs && (emitterWs.readyState === 0 || emitterWs.readyState === 1)) return;
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    emitterWs = new WebSocket(proto + location.host + '/ws');
+    emitterWs.onopen = () => {
+      emitterWs.send(JSON.stringify({ event: 'register_emisor', token: t }));
+    };
+    emitterWs.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        const curId = document.getElementById('devSel').value;
+        if (msg.event === 'frame' && localLiveActive && msg.device_id === curId && msg.frame_jpeg_b64) {
+          document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + msg.frame_jpeg_b64;
+        }
+      } catch (e) {}
+    };
+    emitterWs.onclose = () => { setTimeout(connectEmitterWs, 2000); };
+  } catch (e) {}
+}
+
+function sendFastCmd(c) {
+  const id = document.getElementById('devSel').value;
+  if (!id) return;
+  if (emitterWs && emitterWs.readyState === 1) {
+    try {
+      emitterWs.send(JSON.stringify({ event: 'emisor_cmd', device_id: id, command: c }));
+      return;
+    } catch (e) {}
+  }
+  cmd(c);
+}
 
 const tok = document.getElementById('tok');
 tok.value = localStorage.getItem('tok') || '';
@@ -1500,18 +1678,47 @@ async function cmd(c) {
 
 async function toggleLiveView() {
   localLiveActive = !localLiveActive;
+  if (localLiveActive) {
+    connectEmitterWs();
+    await cmd({ type: 'set_stream_profile', profile: currentProfile });
+  }
   await cmd({ type: 'set_live_view', enabled: localLiveActive });
   const btn = document.getElementById('liveBtn');
   if (localLiveActive) {
     btn.className = 'btn btn-danger';
     btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>Apagar pantalla en vivo</span>';
   } else {
+    exitFullScreenStage();
     btn.className = 'btn btn-emerald';
     btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg><span>Ver pantalla en tiempo real</span>';
   }
-  document.getElementById('screenStage').style.display = localLiveActive ? 'block' : 'none';
+  document.getElementById('screenStage').style.display = localLiveActive ? (document.getElementById('screenStage').classList.contains('fs-mode') ? 'flex' : 'block') : 'none';
   document.getElementById('liveOffBox').style.display = localLiveActive ? 'none' : 'block';
   document.getElementById('liveControls').style.display = localLiveActive ? 'block' : 'none';
+}
+
+function toggleFullScreenStage() {
+  const st = document.getElementById('screenStage');
+  if (!localLiveActive) {
+    toggleLiveView().then(() => enterFs(st));
+    return;
+  }
+  if (st.classList.contains('fs-mode')) exitFullScreenStage();
+  else enterFs(st);
+}
+
+function enterFs(st) {
+  st.classList.add('fs-mode');
+  st.style.display = 'flex';
+  if (st.requestFullscreen) st.requestFullscreen().catch(() => {});
+}
+
+function exitFullScreenStage(ev) {
+  if (ev) ev.stopPropagation();
+  const st = document.getElementById('screenStage');
+  st.classList.remove('fs-mode');
+  if (localLiveActive) st.style.display = 'block';
+  if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
 }
 
 async function toggleReadOnly() {
@@ -1531,8 +1738,11 @@ async function setProfile(p) {
   document.getElementById('profLow').classList.toggle('active', p === 'low');
   document.getElementById('profBal').classList.toggle('active', p === 'balanced');
   document.getElementById('profHigh').classList.toggle('active', p === 'high');
+  const u = document.getElementById('profUltra');
+  if (u) u.classList.toggle('active', p === 'ultra');
   await cmd({ type: 'set_stream_profile', profile: p });
-  showToast('Calidad: ' + (p === 'low' ? 'Baja' : p === 'high' ? 'Alta' : 'Media'));
+  const names = { low: 'Baja', balanced: 'Media', high: 'Alta', ultra: 'Ultra HD' };
+  showToast('Calidad: ' + (names[p] || p));
 }
 
 function sendTxt() {
@@ -1640,6 +1850,9 @@ function detectExternalDevices() {
 function renderExternalDevices(items) {
   const box = document.getElementById('extDevicesList');
   if (!box) return;
+  const sig = JSON.stringify(items || []);
+  if (sig === lastExtSig) return;
+  lastExtSig = sig;
   if (!items || !items.length) {
     box.innerHTML = '<div class="kv"><div class="kv-sub">Sin dispositivos externos detectados aún.</div></div>';
     return;
@@ -1662,29 +1875,224 @@ function renderExternalDevices(items) {
 
 function padClick(button) {
   if (readOnlyLive) { showToast('Desactiva "Solo ver"'); return; }
-  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button, count: 1 });
+  sendFastCmd({ type: 'mouse_click', button, count: 1 });
 }
 
-(function initTouchPad() {
-  const pad = document.getElementById('touchPad');
-  if (!pad) return;
-  let dragging = false, lastSend = 0;
-  pad.addEventListener('pointerdown', e => { dragging = true; pad.setPointerCapture(e.pointerId); });
-  pad.addEventListener('pointerup', () => { dragging = false; });
-  pad.addEventListener('pointercancel', () => { dragging = false; });
-  pad.addEventListener('pointermove', e => {
-    if (!dragging || readOnlyLive) return;
-    const now = Date.now();
-    if (now - lastSend < 45) return;
-    lastSend = now;
-    const r = pad.getBoundingClientRect();
-    lastPct = {
-      x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height))
-    };
-    cmd({ type: 'mouse_move_abs', x_pct: lastPct.x, y_pct: lastPct.y });
+function padDoubleClick() {
+  if (readOnlyLive) { showToast('Desactiva "Solo ver"'); return; }
+  sendFastCmd({ type: 'mouse_click', button: 'left', count: 2 });
+}
+
+function attachRelativeSurface(el, isStage) {
+  if (!el) return;
+  let activeId = null, prevX = 0, prevY = 0, movedDist = 0, downAt = 0, holdTimer = null, holdFired = false, accX = 0, accY = 0, lastFlush = 0;
+
+  function flushMove() {
+    if (accX === 0 && accY === 0) return;
+    const dx = Math.round(accX), dy = Math.round(accY);
+    accX -= dx; accY -= dy;
+    if (dx !== 0 || dy !== 0) {
+      sendFastCmd({ type: 'mouse_move_rel', dx, dy });
+    }
+  }
+
+  el.addEventListener('pointerdown', e => {
+    if (e.target && e.target.classList && e.target.classList.contains('fs-exit-btn')) return;
+    if (readOnlyLive || (isStage && !localLiveActive)) return;
+    connectEmitterWs();
+    activeId = e.pointerId;
+    try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    prevX = e.clientX; prevY = e.clientY;
+    movedDist = 0; accX = 0; accY = 0;
+    downAt = Date.now();
+    holdFired = false;
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      if (activeId !== null && movedDist < 10) {
+        holdFired = true;
+        if (navigator.vibrate) navigator.vibrate(35);
+        if (isStage) showRipple(prevX, prevY);
+        sendFastCmd({ type: 'mouse_click', button: 'right', count: 1 });
+        showToast('Clic derecho');
+      }
+    }, 460);
   });
+
+  el.addEventListener('pointermove', e => {
+    if (e.pointerId !== activeId || readOnlyLive || (isStage && !localLiveActive)) return;
+    const rawDx = e.clientX - prevX;
+    const rawDy = e.clientY - prevY;
+    prevX = e.clientX; prevY = e.clientY;
+    movedDist += Math.hypot(rawDx, rawDy);
+    if (movedDist >= 10) clearTimeout(holdTimer);
+    const sens = parseFloat((document.getElementById('padSens') || {}).value || '1.8') * 1.35;
+    accX += rawDx * sens;
+    accY += rawDy * sens;
+    const now = Date.now();
+    if (now - lastFlush >= 18) {
+      lastFlush = now;
+      flushMove();
+    }
+  });
+
+  function endPtr(e) {
+    if (e.pointerId !== activeId) return;
+    clearTimeout(holdTimer);
+    flushMove();
+    const dt = Date.now() - downAt;
+    if (!holdFired && movedDist < 10 && dt < 350 && !readOnlyLive && (!isStage || localLiveActive)) {
+      if (isStage) showRipple(e.clientX, e.clientY);
+      sendFastCmd({ type: 'mouse_click', button: 'left', count: 1 });
+    }
+    activeId = null;
+  }
+
+  el.addEventListener('pointerup', endPtr);
+  el.addEventListener('pointercancel', endPtr);
+}
+
+attachRelativeSurface(document.getElementById('touchPad'), false);
+
+// Photo Editor (Pencil Draw + Crop)
+let edBaseImg = null;
+let edSnapshotImg = null;
+let edTool = 'draw';
+let edColor = '#EF4444';
+let edDrawing = false;
+let edStartX = 0, edStartY = 0;
+let cropRect = null;
+let edFileName = 'foto_editada.jpg';
+
+function setEditorTool(t) {
+  edTool = t;
+  document.getElementById('toolDrawBtn').classList.toggle('active', t === 'draw');
+  document.getElementById('toolCropBtn').classList.toggle('active', t === 'crop');
+  document.getElementById('applyCropBtn').style.display = t === 'crop' ? 'inline-flex' : 'none';
+  cropRect = null;
+}
+
+function setBrushColor(c, btn) {
+  edColor = c;
+  document.querySelectorAll('.color-dot').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+}
+
+function loadImgIntoCanvas(imgObj) {
+  const cv = document.getElementById('photoCanvas');
+  const maxW = 1280;
+  let w = imgObj.naturalWidth || imgObj.width || 640;
+  let h = imgObj.naturalHeight || imgObj.height || 360;
+  if (w > maxW) { h = Math.round(h * (maxW / w)); w = maxW; }
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
+  ctx.drawImage(imgObj, 0, 0, w, h);
+}
+
+function resetEditorImage() {
+  if (edBaseImg) {
+    loadImgIntoCanvas(edBaseImg);
+    cropRect = null;
+    document.getElementById('applyCropBtn').style.display = edTool === 'crop' ? 'inline-flex' : 'none';
+  }
+}
+
+function closePhotoEditor() {
+  document.getElementById('photoEditorWrap').style.display = 'none';
+  edBaseImg = null;
+}
+
+(function initPhotoCanvas() {
+  const cv = document.getElementById('photoCanvas');
+  if (!cv) return;
+  function toCvCoords(e) {
+    const r = cv.getBoundingClientRect();
+    return {
+      x: (e.clientX - r.left) * (cv.width / Math.max(1, r.width)),
+      y: (e.clientY - r.top) * (cv.height / Math.max(1, r.height))
+    };
+  }
+  cv.addEventListener('pointerdown', e => {
+    if (!edBaseImg) return;
+    edDrawing = true;
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    const p = toCvCoords(e);
+    edStartX = p.x; edStartY = p.y;
+    const ctx = cv.getContext('2d');
+    if (edTool === 'draw') {
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.strokeStyle = edColor;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = parseFloat(document.getElementById('brushSizeInp').value || '5') * (cv.width / 500);
+    } else {
+      edSnapshotImg = ctx.getImageData(0, 0, cv.width, cv.height);
+    }
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!edDrawing) return;
+    const p = toCvCoords(e);
+    const ctx = cv.getContext('2d');
+    if (edTool === 'draw') {
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    } else if (edSnapshotImg) {
+      ctx.putImageData(edSnapshotImg, 0, 0);
+      const rx = Math.min(edStartX, p.x), ry = Math.min(edStartY, p.y);
+      const rw = Math.abs(p.x - edStartX), rh = Math.abs(p.y - edStartY);
+      cropRect = { x: rx, y: ry, w: rw, h: rh };
+      ctx.save();
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = Math.max(2, cv.width / 250);
+      ctx.setLineDash([8, 6]);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.restore();
+    }
+  });
+  function stopDraw() { edDrawing = false; }
+  cv.addEventListener('pointerup', stopDraw);
+  cv.addEventListener('pointercancel', stopDraw);
 })();
+
+function applyCanvasCrop() {
+  const cv = document.getElementById('photoCanvas');
+  const ctx = cv.getContext('2d');
+  if (!cropRect || cropRect.w < 16 || cropRect.h < 16) {
+    showToast('Arrastra un área sobre la imagen para recortar');
+    return;
+  }
+  if (edSnapshotImg) ctx.putImageData(edSnapshotImg, 0, 0);
+  const cut = ctx.getImageData(Math.round(cropRect.x), Math.round(cropRect.y), Math.round(cropRect.w), Math.round(cropRect.h));
+  cv.width = cut.width;
+  cv.height = cut.height;
+  ctx.putImageData(cut, 0, 0);
+  edSnapshotImg = null;
+  cropRect = null;
+  setEditorTool('draw');
+  showToast('Recorte aplicado');
+}
+
+async function sendEditedPhoto() {
+  const cv = document.getElementById('photoCanvas');
+  if (edTool === 'crop' && edSnapshotImg) {
+    cv.getContext('2d').putImageData(edSnapshotImg, 0, 0);
+  }
+  const dataUrl = cv.toDataURL('image/jpeg', 0.9);
+  const b64 = dataUrl.split(',')[1];
+  const mode = document.getElementById('widgetModeSel').value;
+  const dur = Math.max(0, parseInt(document.getElementById('widgetDurationInp').value || '0', 10) || 0);
+  showToast('Enviando foto a la PC...');
+  await cmd({
+    type: 'show_media',
+    filename: edFileName,
+    mime: 'image/jpeg',
+    data_b64: b64,
+    widget_mode: mode,
+    duration_sec: dur
+  });
+  showToast('Foto mostrada en la PC');
+}
 
 function uploadMediaFile(inp) {
   const file = inp.files && inp.files[0];
@@ -1697,10 +2105,22 @@ function uploadMediaFile(inp) {
   const reader = new FileReader();
   reader.onload = async () => {
     const res = String(reader.result || '');
-    const b64 = res.includes(',') ? res.split(',')[1] : res;
-    showToast('Enviando archivo a la PC...');
-    await cmd({ type: 'show_media', filename: file.name, mime: file.type || '', data_b64: b64 });
-    showToast('Archivo enviado a la PC');
+    if ((file.type || '').startsWith('image/')) {
+      edFileName = (file.name || 'foto').replace(/\.[^.]+$/, '') + '.jpg';
+      const img = new Image();
+      img.onload = () => {
+        edBaseImg = img;
+        document.getElementById('photoEditorWrap').style.display = 'block';
+        setEditorTool('draw');
+        loadImgIntoCanvas(img);
+      };
+      img.src = res;
+    } else {
+      const b64 = res.includes(',') ? res.split(',')[1] : res;
+      showToast('Enviando video a la PC...');
+      await cmd({ type: 'show_media', filename: file.name, mime: file.type || '', data_b64: b64 });
+      showToast('Video enviado a la PC');
+    }
     inp.value = '';
   };
   reader.readAsDataURL(file);
@@ -1853,21 +2273,25 @@ async function poll() {
     }
 
     const sel = document.getElementById('devSel');
-    const cur = sel.value;
-    sel.innerHTML = '';
-    if (!devs.length) {
-      const o = document.createElement('option');
-      o.value = '';
-      o.textContent = 'Sin dispositivos';
-      sel.appendChild(o);
-    } else {
-      devs.forEach(d => {
+    const newSig = devs.map(d => `${d.device_id}|${d.device_name}|${d.online ? 1 : 0}`).join(';;');
+    if (newSig !== lastDevSig && document.activeElement !== sel) {
+      lastDevSig = newSig;
+      const cur = sel.value;
+      sel.innerHTML = '';
+      if (!devs.length) {
         const o = document.createElement('option');
-        o.value = d.device_id;
-        o.textContent = `${d.device_name} [${d.online ? 'ON' : 'OFF'}]`;
+        o.value = '';
+        o.textContent = 'Sin dispositivos';
         sel.appendChild(o);
-      });
-      if (cur && devs.some(d => d.device_id === cur)) sel.value = cur;
+      } else {
+        devs.forEach(d => {
+          const o = document.createElement('option');
+          o.value = d.device_id;
+          o.textContent = `${d.device_name} [${d.online ? 'ON' : 'OFF'}]`;
+          sel.appendChild(o);
+        });
+        if (cur && devs.some(d => d.device_id === cur)) sel.value = cur;
+      }
     }
     draw();
     if (j.logs) {
@@ -1898,29 +2322,11 @@ function showRipple(clientX, clientY) {
   setTimeout(() => rip.remove(), 460);
 }
 
-stage.addEventListener('pointerdown', e => {
-  if (!localLiveActive || readOnlyLive) return;
-  if (e.button === 2) return;
-  lastPct = getPct(e.clientX, e.clientY);
-  showRipple(e.clientX, e.clientY);
-  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button: 'left', count: 1 });
-});
+attachRelativeSurface(stage, true);
+stage.addEventListener('contextmenu', e => e.preventDefault());
 
-stage.addEventListener('dblclick', e => {
-  if (!localLiveActive || readOnlyLive) return;
-  lastPct = getPct(e.clientX, e.clientY);
-  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button: 'left', count: 2 });
-});
-
-stage.addEventListener('contextmenu', e => {
-  e.preventDefault();
-  if (!localLiveActive || readOnlyLive) return;
-  lastPct = getPct(e.clientX, e.clientY);
-  showRipple(e.clientX, e.clientY);
-  cmd({ type: 'mouse_tap_abs', x_pct: lastPct.x, y_pct: lastPct.y, button: 'right', count: 1 });
-});
-
-setInterval(poll, 450);
+connectEmitterWs();
+setInterval(poll, 1200);
 poll();
 </script>
 </body>
