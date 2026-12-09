@@ -22,31 +22,52 @@ DEFAULT_AI_KEYS = [
 ]
 
 
+AI_KEYS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_keys_store.json")
+
+
 class KeyRotator5:
     def __init__(self, keys):
         self.lock = threading.Lock()
-        self.keys = list(keys[:5]) + ["API_KEY_POR_DEFECTO"] * max(0, 5 - len(keys))
-        self.cooldowns = [0.0] * 5
+        loaded = None
+        try:
+            if os.path.isfile(AI_KEYS_FILE):
+                with open(AI_KEYS_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                    if isinstance(d, list) and d:
+                        loaded = [str(x).strip() for x in d if str(x).strip()]
+        except Exception:
+            loaded = None
+        base = loaded if loaded else list(keys)
+        if not base:
+            base = ["API_KEY_1_POR_DEFECTO"]
+        self.keys = base
+        self.cooldowns = [0.0] * len(self.keys)
         self.cursor = 0
 
     def set_keys(self, new_keys):
         with self.lock:
-            cleaned = [str(k).strip() for k in (new_keys or [])[:5]]
-            while len(cleaned) < 5:
-                cleaned.append("API_KEY_POR_DEFECTO")
+            cleaned = [str(k).strip() for k in (new_keys or []) if str(k).strip()]
+            if not cleaned:
+                cleaned = ["API_KEY_1_POR_DEFECTO"]
             self.keys = cleaned
-            self.cooldowns = [0.0] * 5
+            self.cooldowns = [0.0] * len(cleaned)
             self.cursor = 0
+            try:
+                with open(AI_KEYS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(cleaned, f)
+            except Exception:
+                pass
 
     def get_keys_info(self):
         now = time.time()
         with self.lock:
-            return [{"index": i + 1, "key": self.keys[i], "available": now >= self.cooldowns[i]} for i in range(5)]
+            return [{"index": i + 1, "key": self.keys[i], "available": now >= self.cooldowns[i]} for i in range(len(self.keys))]
 
     def call_gemini(self, prompt_text, system_instruction=""):
         with self.lock:
-            order = [(self.cursor + i) % 5 for i in range(5)]
-            self.cursor = (self.cursor + 1) % 5
+            total = len(self.keys)
+            order = [(self.cursor + i) % total for i in range(total)]
+            self.cursor = (self.cursor + 1) % total
         last_err = "Sin claves configuradas"
         for idx in order:
             k = self.keys[idx]
@@ -73,7 +94,7 @@ class KeyRotator5:
                         return True, txt, idx + 1
             except Exception as e:
                 last_err = f"Clave #{idx+1}: {e}"
-        return False, f"Fallo con las 5 APIs ({last_err})", None
+        return False, f"Fallo con {total} APIs ({last_err})", None
 
 
 rotator = KeyRotator5(DEFAULT_AI_KEYS)
@@ -372,6 +393,56 @@ def music_search():
                     "url": it.get("previewUrl", ""),
                 })
         return jsonify({"ok": True, "results": items})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "results": []}), 502
+
+
+@app.route("/api/media/search", methods=["GET"])
+def media_search():
+    q = (request.args.get("q") or "").strip()
+    kind = (request.args.get("kind") or "image").strip().lower()
+    if not q:
+        return jsonify({"ok": True, "results": []})
+    search_terms = q
+    try:
+        has_real = any(k and not k.startswith("API_KEY_") for k in rotator.keys)
+        if has_real and len(q.split()) >= 2:
+            ok_ai, ai_kw, _ = rotator.call_gemini(
+                f"Convierte esta búsqueda a 2-4 palabras clave cortas en inglés para buscar fotos/videos: {q}",
+                "Responde SOLO las palabras clave separadas por espacios, sin explicación."
+            )
+            if ok_ai and ai_kw and len(ai_kw) < 60:
+                search_terms = ai_kw.strip()
+    except Exception:
+        pass
+    ftype = "video" if kind == "video" else "bitmap"
+    try:
+        hdr = {"User-Agent": "EmisorRemotoMediaSearch/1.0 (https://emisor-control-remoto.onrender.com)"}
+        r = http_requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query", "format": "json", "generator": "search",
+                "gsrnamespace": 6, "gsrsearch": f"filetype:{ftype} {search_terms}", "gsrlimit": 12,
+                "prop": "imageinfo", "iiprop": "url|mime", "iiurlwidth": 400,
+            },
+            headers=hdr, timeout=10,
+        )
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        out = []
+        for p in pages.values():
+            ii = (p.get("imageinfo") or [{}])[0]
+            u = ii.get("url")
+            th = ii.get("thumburl") or u
+            if not u:
+                continue
+            out.append({
+                "title": str(p.get("title", "")).replace("File:", ""),
+                "thumb_url": th,
+                "url": u,
+                "mime": ii.get("mime", "video/webm" if kind == "video" else "image/jpeg"),
+                "kind": "video" if kind == "video" else "image",
+            })
+        return jsonify({"ok": True, "results": out, "used_query": search_terms})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "results": []}), 502
 
@@ -1348,16 +1419,21 @@ UI_HTML = r"""<!DOCTYPE html>
           <div class="card-icon" style="color: var(--primary);">🧩</div>
           <div>
             <h2>Juegos Didácticos y Retos</h2>
-            <p class="card-sub">Difumina la pantalla de la PC hasta resolver el reto</p>
+            <p class="card-sub">Generación aleatoria cada vez + pistas progresivas automáticas</p>
           </div>
         </div>
       </div>
       <div class="power-grid" style="margin-bottom:10px;">
-        <button class="btn btn-primary" type="button" onclick="startPcGame('math')">Matemáticas</button>
+        <button class="btn btn-primary" type="button" onclick="startPcGame('random')">🎲 Aleatorio</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('math')">Matemáticas</button>
         <button class="btn btn-emerald" type="button" onclick="startPcGame('sequence')">Secuencia Lógica</button>
         <button class="btn btn-amber" type="button" onclick="startPcGame('word')">Ordenar Palabra</button>
-        <button class="btn btn-outline-danger" type="button" onclick="stopPcGame()">Quitar juego</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('memory')">Memoria Visual</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('intruder')">El Intruso</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('riddle')">Acertijo</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('chain')">Cálculo 3 Pasos</button>
       </div>
+      <button class="btn btn-outline-danger btn-block" type="button" onclick="stopPcGame()">Quitar juego de la PC</button>
     </article>
   </section>
 
@@ -1402,21 +1478,6 @@ UI_HTML = r"""<!DOCTYPE html>
         <button class="chip" type="button" onclick="useChip('Abre Chrome y busca noticias de hoy')">Buscar en Chrome</button>
         <button class="chip" type="button" onclick="useChip('Abre calculadora')">Abrir Calculadora</button>
       </div>
-
-      <details class="keys-box">
-        <summary>
-          <span>Configurar 5 API Keys de Google AI Studio</span>
-          <span style="font-size:0.75rem; color:var(--muted);">Mostrar / Ocultar</span>
-        </summary>
-        <div style="margin-top:8px;">
-          <div class="key-row"><span id="kb1" class="key-badge key-ok">#1</span><input class="input" type="text" id="apiKey1" placeholder="API Key 1"></div>
-          <div class="key-row"><span id="kb2" class="key-badge key-ok">#2</span><input class="input" type="text" id="apiKey2" placeholder="API Key 2"></div>
-          <div class="key-row"><span id="kb3" class="key-badge key-ok">#3</span><input class="input" type="text" id="apiKey3" placeholder="API Key 3"></div>
-          <div class="key-row"><span id="kb4" class="key-badge key-ok">#4</span><input class="input" type="text" id="apiKey4" placeholder="API Key 4"></div>
-          <div class="key-row"><span id="kb5" class="key-badge key-ok">#5</span><input class="input" type="text" id="apiKey5" placeholder="API Key 5"></div>
-          <button class="btn btn-emerald btn-block" style="margin-top:10px;" type="button" onclick="saveAiKeys()">Guardar las 5 API Keys</button>
-        </div>
-      </details>
     </article>
 
     <article class="card" data-tab="control">
@@ -1463,13 +1524,13 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="section-label" style="margin-top:0;">Volumen del sistema</div>
       <div class="row" style="margin-bottom:8px;">
-        <input type="range" id="volRange" min="0" max="100" value="60" style="flex:1;" oninput="document.getElementById('volValLbl').textContent=this.value+'%';" onchange="sendVolLevel(this.value)">
+        <input type="range" id="volRange" min="0" max="100" value="60" style="flex:1;" oninput="onVolSlider(this.value)" onchange="sendVolLevel(this.value)">
         <span id="volValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">60%</span>
         <button class="btn btn-soft btn-sm" type="button" onclick="sendVol('mute')">Silenciar</button>
       </div>
-      <div class="section-label">Brillo de pantalla</div>
+      <div class="section-label">Brillo de pantalla (en vivo)</div>
       <div class="row">
-        <input type="range" id="brightRange" min="10" max="100" value="70" style="flex:1;" oninput="document.getElementById('brightValLbl').textContent=this.value+'%';" onchange="sendBrightness(this.value)">
+        <input type="range" id="brightRange" min="10" max="100" value="70" style="flex:1;" oninput="onBrightSlider(this.value)" onchange="sendBrightness(this.value)">
         <span id="brightValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">70%</span>
       </div>
       <div class="section-label">Pantalla física de la PC</div>
@@ -1538,20 +1599,50 @@ UI_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <h2>Foto o Video en pantalla</h2>
-            <p class="card-sub">Muestra una imagen o video en la PC desde URL o ruta</p>
+            <p class="card-sub">Busca en internet, elige varias de galería o toma fotos/videos en cola</p>
           </div>
         </div>
       </div>
+      <div class="seg" style="width:100%; margin-bottom:8px;">
+        <button type="button" id="mSearchImgBtn" class="active" style="flex:1;" onclick="setMediaSearchKind('image')">🖼 Buscar Fotos</button>
+        <button type="button" id="mSearchVidBtn" style="flex:1;" onclick="setMediaSearchKind('video')">🎬 Buscar Videos</button>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <input class="input" type="text" id="mediaSearchInp" style="flex:1;" placeholder="Busca con lenguaje natural (ej: gatos graciosos, atardecer)..." onkeydown="if(event.key==='Enter'){searchOnlineMedia();}">
+        <button class="btn btn-primary btn-sm" type="button" onclick="searchOnlineMedia()">Buscar</button>
+      </div>
+      <div id="mediaSearchGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(90px, 1fr)); gap:6px; max-height:190px; overflow-y:auto; margin-bottom:8px;"></div>
+
       <div class="row">
-        <input class="input" type="text" id="mediaUrlInp" style="flex:1;" placeholder="https://... (imagen o video)" onkeydown="if(event.key==='Enter'){showMedia();}">
-        <button class="btn btn-primary" type="button" onclick="showMedia()">Mostrar URL</button>
-        <button class="btn btn-outline-danger" type="button" onclick="hideMedia()">Cerrar en PC</button>
+        <input class="input" type="text" id="mediaUrlInp" style="flex:1;" placeholder="https://... (pegar enlace directo)" onkeydown="if(event.key==='Enter'){showMedia();}">
+        <button class="btn btn-primary btn-sm" type="button" onclick="showMedia()">Mostrar URL</button>
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="hideMedia()">Cerrar en PC</button>
       </div>
       <div class="row" style="margin-top:8px;">
-        <input type="file" id="mediaFileInp" accept="image/*,video/*" style="display:none;" onchange="uploadMediaFile(this)">
+        <input type="file" id="mediaFileInp" accept="image/*,video/*" multiple style="display:none;" onchange="uploadMediaFile(this)">
         <input type="file" id="mediaCapInp" accept="image/*,video/*" capture="environment" style="display:none;" onchange="uploadMediaFile(this)">
-        <button class="btn btn-emerald" style="flex:1;" type="button" onclick="document.getElementById('mediaFileInp').click()">Galería</button>
-        <button class="btn btn-amber" style="flex:1;" type="button" onclick="document.getElementById('mediaCapInp').click()">Grabar / Foto ahora</button>
+        <button class="btn btn-emerald" style="flex:1;" type="button" onclick="document.getElementById('mediaFileInp').click()">Galería (varias)</button>
+        <button class="btn btn-amber" style="flex:1;" type="button" onclick="document.getElementById('mediaCapInp').click()">Tomar foto / video</button>
+      </div>
+
+      <div id="mediaQueueWrap" class="editor-wrap" style="margin-top:10px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <strong style="font-size:0.84rem;">Cola para mostrar (<span id="mqCountLbl">0</span>)</strong>
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="clearMediaQueue()">Vaciar cola</button>
+        </div>
+        <div id="mediaQueueList" style="display:flex; flex-direction:column; gap:5px; max-height:150px; overflow-y:auto; margin-bottom:8px;"></div>
+        <div class="row" style="margin-bottom:6px;">
+          <select id="mqModeSel" class="input" style="flex:1.2;">
+            <option value="desktop_widget">Widget en escritorio (debajo)</option>
+            <option value="fullscreen_timed">Pantalla completa destacada</option>
+          </select>
+          <input type="number" id="mqSecInp" class="input" style="flex:0.6; min-width:85px;" min="1" max="300" value="5" title="Segundos por foto">
+        </div>
+        <div class="toggle-tile" style="margin-bottom:8px; padding:8px 10px;">
+          <div class="toggle-info"><strong>🔁 Repetir cola en bucle</strong><span>Si está desactivado dará una sola vuelta y cerrará</span></div>
+          <input type="checkbox" id="mqLoopChk" style="width:20px; height:20px;">
+        </div>
+        <button class="btn btn-primary btn-block" type="button" onclick="sendMediaQueueToPc()">▶ Enviar cola y mostrar en PC</button>
       </div>
 
       <div id="photoEditorWrap" class="editor-wrap">
@@ -1664,6 +1755,14 @@ UI_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-primary btn-sm" type="button" onclick="searchMusic()">Buscar</button>
         <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopPcMusic()">Detener</button>
       </div>
+      <div class="row row-stretch" style="margin-bottom:8px;">
+        <button id="musicRepeatBtn" class="btn btn-soft btn-sm" type="button" onclick="cycleMusicRepeat()">🔁 Repetir: OFF</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="pausePcMusic()">⏹ Pausar</button>
+      </div>
+      <div class="toggle-tile" style="margin-bottom:8px; padding:8px 10px;">
+        <div class="toggle-info"><strong>Guardar música en caché de la PC</strong><span>Descarga completa antes de sonar; conserva copia oculta si se activa</span></div>
+        <input type="checkbox" id="keepMusicCacheChk" style="width:20px; height:20px;">
+      </div>
       <audio id="phoneMusicPreview" controls style="width:100%; margin-bottom:8px; display:none;"></audio>
       <div id="musicResultsBox" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto; margin-bottom:8px;"></div>
       <div class="section-label">Playlist (<span id="plCountLbl">0</span>)</div>
@@ -1695,6 +1794,11 @@ UI_HTML = r"""<!DOCTYPE html>
       <div class="row">
         <button id="recAudioBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="toggleAudioRecord()">Grabar audio</button>
         <button id="sendRecAudioBtn" class="btn btn-emerald btn-sm" style="flex:1; display:none;" type="button" onclick="sendRecordedAudio()">Enviar a la PC</button>
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopAudioNoteOnPc()">⏹ Detener</button>
+      </div>
+      <div class="toggle-tile" style="margin-top:8px; margin-bottom:0; padding:8px 10px;">
+        <div class="toggle-info"><strong>🔁 Repetir nota de audio en bucle</strong><span>Sigue sonando incluso tras reinicio hasta detenerlo</span></div>
+        <input type="checkbox" id="audioLoopChk" style="width:20px; height:20px;">
       </div>
       <audio id="audioPreviewPlayer" controls style="width:100%; margin-top:8px; display:none;"></audio>
 
@@ -1792,6 +1896,27 @@ UI_HTML = r"""<!DOCTYPE html>
     <div class="row" style="margin-bottom:10px;">
       <input class="input" type="password" id="tok" style="flex:1;" placeholder="Token secreto" autocomplete="off">
       <button class="btn btn-soft btn-sm" type="button" onclick="toggleTokenVis()">Ver</button>
+    </div>
+
+    <div class="section-label">API Keys de Google AI Studio (Protegidas)</div>
+    <div id="keysLockBox" class="kv" style="margin-bottom:10px;">
+      <div class="kv-sub" style="margin-bottom:8px;">Desbloquea con tu huella o PIN de 5 dígitos (por defecto: 12345) para ver, editar o agregar más API Keys.</div>
+      <div class="row" style="margin-bottom:8px;">
+        <input class="input" type="password" id="keysPinInp" inputmode="numeric" maxlength="5" style="flex:1;" placeholder="PIN de 5 dígitos" onkeydown="if(event.key==='Enter'){unlockKeysWithPin();}">
+        <button class="btn btn-primary btn-sm" type="button" onclick="unlockKeysWithPin()">Desbloquear PIN</button>
+      </div>
+      <button class="btn btn-emerald btn-sm btn-block" type="button" onclick="unlockKeysWithBio()">👆 Desbloquear con Huella Dactilar</button>
+    </div>
+    <div id="keysUnlockedBox" style="display:none; margin-bottom:10px;">
+      <div id="dynamicKeysList" style="display:flex; flex-direction:column; gap:6px; margin-bottom:8px;"></div>
+      <div class="row row-stretch" style="margin-bottom:8px;">
+        <button class="btn btn-soft btn-sm" type="button" onclick="addAiKeyRow('')">+ Agregar otra API Key</button>
+        <button class="btn btn-emerald btn-sm" type="button" onclick="saveAiKeys()">Guardar API Keys</button>
+      </div>
+      <div class="row">
+        <input class="input" type="password" id="newKeysPinInp" inputmode="numeric" maxlength="5" style="flex:1;" placeholder="Nuevo PIN (5 dígitos)">
+        <button class="btn btn-soft btn-sm" type="button" onclick="changeKeysPin()">Cambiar PIN</button>
+      </div>
     </div>
 
     <div class="section-label">Registro de actividad</div>
@@ -2102,11 +2227,23 @@ function previewMusic(i) {
   p.style.display = 'block';
   p.play().catch(() => {});
 }
+let musicRepeatMode = 'off';
+function cycleMusicRepeat() {
+  const order = ['off', 'one', 'all'];
+  musicRepeatMode = order[(order.indexOf(musicRepeatMode) + 1) % order.length];
+  const labels = { off: '🔁 Repetir: OFF', one: '🔂 Repetir: Canción', all: '🔁 Repetir: Playlist' };
+  document.getElementById('musicRepeatBtn').textContent = labels[musicRepeatMode];
+}
+function pausePcMusic() {
+  cmd({ type: 'music_pause' });
+  showToast('Música pausada');
+}
 function playMusicOnPc(i) {
   const m = musicResults[i];
   if (!m) return;
-  cmd({ type: 'music_play', url: m.url, title: m.title });
-  showToast('Reproduciendo en PC: ' + m.title);
+  const keepCached = !!(document.getElementById('keepMusicCacheChk') && document.getElementById('keepMusicCacheChk').checked);
+  cmd({ type: 'music_play', tracks: [{ url: m.url, title: m.title }], repeat: musicRepeatMode, keep_cached: keepCached });
+  showToast('Descargando y reproduciendo: ' + m.title);
 }
 function addToPlaylist(i) {
   const m = musicResults[i];
@@ -2126,12 +2263,74 @@ function renderPlaylist() {
 }
 function playMusicPlaylist() {
   if (!musicPlaylist.length) { showToast('Playlist vacía'); return; }
-  playMusicOnPc(musicResults.indexOf(musicPlaylist[0]) >= 0 ? musicResults.indexOf(musicPlaylist[0]) : 0);
-  cmd({ type: 'music_play', url: musicPlaylist[0].url, title: musicPlaylist[0].title });
+  const keepCached = !!(document.getElementById('keepMusicCacheChk') && document.getElementById('keepMusicCacheChk').checked);
+  const trks = musicPlaylist.map(m => ({ url: m.url, title: m.title }));
+  cmd({ type: 'music_play', tracks: trks, repeat: musicRepeatMode, keep_cached: keepCached });
+  showToast('Descargando playlist en la PC (' + trks.length + ')...');
 }
 function stopPcMusic() {
   cmd({ type: 'music_stop' });
   showToast('Música detenida en la PC');
+}
+
+let cachedAiKeys = [];
+let keysUnlocked = false;
+function getKeysPin() {
+  return localStorage.getItem('emisor_keys_pin') || '12345';
+}
+function renderDynamicKeys() {
+  const box = document.getElementById('dynamicKeysList');
+  if (!box) return;
+  if (!cachedAiKeys.length) cachedAiKeys = [{ index: 1, key: '', available: true }];
+  box.innerHTML = cachedAiKeys.map((k, idx) => `
+    <div class="key-row">
+      <span class="key-badge ${k.available !== false ? 'key-ok' : 'key-cool'}">#${idx + 1}</span>
+      <input class="input dyn-ai-key" type="text" value="${esc(k.key || '')}" oninput="cachedAiKeys[${idx}].key=this.value" placeholder="API Key #${idx + 1}">
+      ${cachedAiKeys.length > 1 ? `<button class="btn btn-outline-danger btn-sm" type="button" onclick="cachedAiKeys.splice(${idx},1);renderDynamicKeys();">✕</button>` : ''}
+    </div>
+  `).join('');
+}
+function addAiKeyRow(val) {
+  cachedAiKeys.push({ index: cachedAiKeys.length + 1, key: val || '', available: true });
+  renderDynamicKeys();
+}
+function unlockKeysSection() {
+  keysUnlocked = true;
+  document.getElementById('keysLockBox').style.display = 'none';
+  document.getElementById('keysUnlockedBox').style.display = 'block';
+  renderDynamicKeys();
+}
+function unlockKeysWithPin() {
+  const inp = document.getElementById('keysPinInp');
+  const pin = (inp.value || '').trim();
+  if (pin === getKeysPin()) {
+    inp.value = '';
+    unlockKeysSection();
+    showToast('API Keys desbloqueadas');
+  } else {
+    showToast('PIN incorrecto');
+  }
+}
+function unlockKeysWithBio() {
+  if (window.AndroidBio && typeof window.AndroidBio.authenticate === 'function') {
+    try { window.AndroidBio.authenticate(); return; } catch (e) {}
+  }
+  showToast('Huella no disponible aquí; usa tu PIN de 5 dígitos');
+}
+window.onBiometricResult = function(ok, msg) {
+  if (ok) {
+    unlockKeysSection();
+    showToast('Huella verificada');
+  } else if (msg) {
+    showToast(msg);
+  }
+};
+function changeKeysPin() {
+  const p = (document.getElementById('newKeysPinInp').value || '').trim();
+  if (!/^\d{5}$/.test(p)) { showToast('El PIN debe tener exactamente 5 dígitos'); return; }
+  localStorage.setItem('emisor_keys_pin', p);
+  document.getElementById('newKeysPinInp').value = '';
+  showToast('PIN de 5 dígitos actualizado');
 }
 
 function openSettingsModal() {
@@ -2139,8 +2338,11 @@ function openSettingsModal() {
   document.getElementById('cfgNotifAction').checked = !!appCfg.notifAction;
   document.getElementById('cfgNotifApp').checked = !!appCfg.notifApp;
   document.getElementById('cfgNotifVibrate').checked = !!appCfg.notifVibrate;
-  document.getElementById('cfgMaxBox').value = Math.max(1, Math.min(20, appCfg.maxBox || 20));
-  document.getElementById('cfgMaxDvd').value = Math.max(1, Math.min(10, appCfg.maxDvd || 10));
+  document.getElementById('cfgMaxBox').value = Math.max(1, Math.min(100, appCfg.maxBox || 20));
+  document.getElementById('cfgMaxDvd').value = Math.max(1, Math.min(100, appCfg.maxDvd || 10));
+  keysUnlocked = false;
+  document.getElementById('keysLockBox').style.display = 'block';
+  document.getElementById('keysUnlockedBox').style.display = 'none';
   renderSavedPcsList();
   document.getElementById('settingsModal').style.display = 'flex';
 }
@@ -2436,7 +2638,9 @@ async function submitDynamicLink() {
 }
 
 async function saveAiKeys() {
-  const keys = [1, 2, 3, 4, 5].map(i => document.getElementById('apiKey' + i).value.trim());
+  const inputs = Array.from(document.querySelectorAll('.dyn-ai-key'));
+  const keys = inputs.map(el => el.value.trim()).filter(Boolean);
+  if (!keys.length) { showToast('Agrega al menos una API Key'); return; }
   try {
     const r = await fetch('/api/ai/keys', {
       method: 'POST',
@@ -2445,8 +2649,10 @@ async function saveAiKeys() {
     });
     const j = await r.json();
     if (j.ok) {
-      appendChat('sys', '5 API Keys guardadas correctamente.');
-      showToast('5 API Keys guardadas');
+      cachedAiKeys = j.ai_keys || keys.map((k, idx) => ({ index: idx + 1, key: k, available: true }));
+      renderDynamicKeys();
+      appendChat('sys', keys.length + ' API Key(s) guardadas correctamente.');
+      showToast(keys.length + ' API Key(s) guardadas');
     } else {
       showToast(j.error || 'No autorizado');
     }
@@ -2662,6 +2868,24 @@ function updateReceptorRemote() {
     updatingSeenOffline = false;
     notifyUpdateProgress(2, 'Iniciando descarga de hola.exe en la PC...', false);
     cmd({ type: 'update_receptor', download_url: autoUrl });
+  }
+}
+
+let _volThrottle = 0, _brightThrottle = 0;
+function onVolSlider(val) {
+  document.getElementById('volValLbl').textContent = val + '%';
+  const now = Date.now();
+  if (now - _volThrottle >= (lanBaseUrl ? 35 : 90)) {
+    _volThrottle = now;
+    sendVolLevel(val);
+  }
+}
+function onBrightSlider(val) {
+  document.getElementById('brightValLbl').textContent = val + '%';
+  const now = Date.now();
+  if (now - _brightThrottle >= (lanBaseUrl ? 22 : 70)) {
+    _brightThrottle = now;
+    sendBrightness(val);
   }
 }
 
@@ -3308,9 +3532,14 @@ async function toggleAudioRecord() {
 
 async function sendRecordedAudio() {
   if (!recordedWavB64) return;
+  const loopAud = !!(document.getElementById('audioLoopChk') && document.getElementById('audioLoopChk').checked);
   showToast('Enviando audio a la PC...');
-  await cmd({ type: 'play_audio', filename: 'nota.wav', data_b64: recordedWavB64 });
-  showToast('Audio reproducido en la PC');
+  await cmd({ type: 'play_audio', filename: 'nota.wav', data_b64: recordedWavB64, loop: loopAud });
+  showToast(loopAud ? 'Audio reproduciéndose en bucle en la PC' : 'Audio reproducido en la PC');
+}
+function stopAudioNoteOnPc() {
+  cmd({ type: 'stop_audio' });
+  showToast('Audio detenido en la PC');
 }
 
 let camStream = null, camTimer = null, camFacing = 'environment';
@@ -3424,40 +3653,204 @@ async function togglePhoneAudioLive() {
   }
 }
 
-function uploadMediaFile(inp) {
-  const file = inp.files && inp.files[0];
-  if (!file) return;
-  const maxBytes = lanBaseUrl ? (80 * 1024 * 1024) : (28 * 1024 * 1024);
-  if (file.size > maxBytes) {
-    showToast('El archivo supera ' + (lanBaseUrl ? '80 MB' : '28 MB'));
-    inp.value = '';
+let mediaQueue = [];
+let mediaSearchKind = 'image';
+let mediaSearchResults = [];
+let editingQueueIdx = -1;
+
+function setMediaSearchKind(k) {
+  mediaSearchKind = k === 'video' ? 'video' : 'image';
+  document.getElementById('mSearchImgBtn').classList.toggle('active', mediaSearchKind === 'image');
+  document.getElementById('mSearchVidBtn').classList.toggle('active', mediaSearchKind === 'video');
+}
+
+async function searchOnlineMedia() {
+  const q = (document.getElementById('mediaSearchInp').value || '').trim();
+  if (!q) { showToast('Escribe qué foto o video buscas'); return; }
+  showToast('Buscando...');
+  try {
+    const r = await fetch(`/api/media/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(mediaSearchKind)}`, {
+      headers: { 'Authorization': 'Bearer ' + tok.value.trim() }
+    });
+    const j = await r.json();
+    mediaSearchResults = j.results || [];
+    renderMediaSearch();
+  } catch (e) {
+    showToast('Error buscando multimedia');
+  }
+}
+
+function renderMediaSearch() {
+  const g = document.getElementById('mediaSearchGrid');
+  if (!g) return;
+  if (!mediaSearchResults.length) {
+    g.innerHTML = '<div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Sin resultados encontrados.</div></div>';
     return;
   }
-  const lowName = (file.name || '').toLowerCase();
-  const isImage = (file.type || '').startsWith('image/') || /\.(jpe?g|png|webp|bmp|gif)$/.test(lowName);
-  if (isImage) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      closeVideoConfig();
-      edFileName = (file.name || 'foto').replace(/\.[^.]+$/, '') + '.jpg';
-      const img = new Image();
-      img.onload = () => {
-        edBaseImg = img;
-        document.getElementById('photoEditorWrap').style.display = 'block';
-        setEditorTool('draw');
-        loadImgIntoCanvas(img);
-      };
-      img.src = String(reader.result || '');
-      inp.value = '';
+  g.innerHTML = mediaSearchResults.map((it, i) => `
+    <div style="border:1px solid var(--border); border-radius:9px; overflow:hidden; background:var(--surface-soft); display:flex; flex-direction:column;">
+      <img src="${esc(it.thumb_url)}" style="width:100%; height:64px; object-fit:cover; background:#0F172A;" loading="lazy">
+      <button class="btn btn-primary btn-sm" style="border-radius:0; padding:4px; font-size:0.72rem;" type="button" onclick="addSearchMediaToQueue(${i})">+ Agregar</button>
+    </div>
+  `).join('');
+}
+
+function addSearchMediaToQueue(i) {
+  const it = mediaSearchResults[i];
+  if (!it) return;
+  mediaQueue.push({
+    name: it.title || (it.kind === 'video' ? 'video.webm' : 'foto.jpg'),
+    kind: it.kind,
+    mime: it.mime,
+    url: it.url,
+    file: null,
+    b64: null
+  });
+  renderMediaQueue();
+  showToast('Agregado a la cola');
+}
+
+function renderMediaQueue() {
+  const wrap = document.getElementById('mediaQueueWrap');
+  const list = document.getElementById('mediaQueueList');
+  const lbl = document.getElementById('mqCountLbl');
+  if (!wrap || !list) return;
+  lbl.textContent = String(mediaQueue.length);
+  wrap.style.display = mediaQueue.length ? 'block' : 'none';
+  list.innerHTML = mediaQueue.map((it, i) => `
+    <div class="toggle-tile" style="margin-bottom:0; padding:6px 8px;">
+      <div class="toggle-info" style="min-width:0; flex:1;">
+        <strong style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${it.kind === 'video' ? '🎬' : '🖼'} ${esc(it.name)}</strong>
+        <span>${it.url ? 'Internet' : 'Archivo local'}</span>
+      </div>
+      <div class="row" style="gap:4px;">
+        ${it.kind === 'image' && (it.b64 || it.file) ? `<button class="btn btn-soft btn-sm" type="button" onclick="editQueuedPhoto(${i})">✏</button>` : ''}
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="mediaQueue.splice(${i},1);renderMediaQueue();">✕</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function clearMediaQueue() {
+  mediaQueue = [];
+  renderMediaQueue();
+}
+
+function editQueuedPhoto(idx) {
+  const it = mediaQueue[idx];
+  if (!it) return;
+  editingQueueIdx = idx;
+  edFileName = it.name || 'foto.jpg';
+  const loadSrc = (src) => {
+    const img = new Image();
+    img.onload = () => {
+      edBaseImg = img;
+      document.getElementById('photoEditorWrap').style.display = 'block';
+      setEditorTool('draw');
+      loadImgIntoCanvas(img);
     };
-    reader.readAsDataURL(file);
+    img.src = src;
+  };
+  if (it.b64) {
+    loadSrc('data:' + (it.mime || 'image/jpeg') + ';base64,' + it.b64);
+  } else if (it.file) {
+    const rd = new FileReader();
+    rd.onload = () => loadSrc(String(rd.result || ''));
+    rd.readAsDataURL(it.file);
+  }
+}
+
+async function uploadQueueItemLan(fileOrBlob, filename) {
+  const r = await fetch(lanBaseUrl + '/api/upload_media_item', {
+    method: 'POST',
+    headers: {
+      'Authorization': 'Bearer ' + tok.value.trim(),
+      'X-Filename': filename || 'qitem.bin'
+    },
+    body: fileOrBlob
+  });
+  return await r.json();
+}
+
+async function sendMediaQueueToPc() {
+  if (!mediaQueue.length) { showToast('Agrega al menos una foto o video'); return; }
+  const mode = document.getElementById('mqModeSel').value;
+  const durPerPhoto = Math.max(1, parseInt(document.getElementById('mqSecInp').value || '5', 10) || 5);
+  const loopQ = !!(document.getElementById('mqLoopChk') && document.getElementById('mqLoopChk').checked);
+  showToast('Preparando ' + mediaQueue.length + ' elemento(s) para la PC...');
+  const payloadItems = [];
+  for (let i = 0; i < mediaQueue.length; i++) {
+    const it = mediaQueue[i];
+    showToast(`Subiendo (${i + 1}/${mediaQueue.length})...`);
+    if (it.url) {
+      payloadItems.push({ kind: it.kind, url: it.url, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
+    } else if (lanBaseUrl && (it.file || it.b64)) {
+      let blob = it.file;
+      if (!blob && it.b64) {
+        const bin = atob(it.b64);
+        const arr = new Uint8Array(bin.length);
+        for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+        blob = new Blob([arr], { type: it.mime || 'application/octet-stream' });
+      }
+      const up = await uploadQueueItemLan(blob, it.name);
+      if (up && up.ok && up.local_path) {
+        payloadItems.push({ kind: it.kind, local_path: up.local_path, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
+      }
+    } else {
+      let b64 = it.b64;
+      if (!b64 && it.file) {
+        b64 = await new Promise(res => {
+          const rd = new FileReader();
+          rd.onload = () => { const s = String(rd.result || ''); res(s.includes(',') ? s.split(',')[1] : s); };
+          rd.readAsDataURL(it.file);
+        });
+      }
+      if (b64) {
+        payloadItems.push({ kind: it.kind, data_b64: b64, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
+      }
+    }
+  }
+  if (!payloadItems.length) { showToast('No se pudieron subir los archivos'); return; }
+  await cmd({ type: 'play_media_queue', items: payloadItems, widget_mode: mode, loop: loopQ });
+  showToast('Mostrando cola en la PC');
+}
+
+function uploadMediaFile(inp) {
+  const files = Array.from(inp.files || []);
+  if (!files.length) return;
+  const maxBytes = lanBaseUrl ? (80 * 1024 * 1024) : (28 * 1024 * 1024);
+  files.forEach(file => {
+    if (file.size > maxBytes) {
+      showToast((file.name || 'Archivo') + ' supera el límite');
+      return;
+    }
+    const lowName = (file.name || '').toLowerCase();
+    const isImage = (file.type || '').startsWith('image/') || /\.(jpe?g|png|webp|bmp|gif)$/.test(lowName);
+    mediaQueue.push({
+      name: file.name || (isImage ? 'foto.jpg' : 'video.mp4'),
+      kind: isImage ? 'image' : 'video',
+      mime: file.type || (isImage ? 'image/jpeg' : 'video/mp4'),
+      file: file,
+      b64: null,
+      url: ''
+    });
+  });
+  renderMediaQueue();
+  if (files.length === 1 && mediaQueue.length === 1) {
+    const only = mediaQueue[0];
+    if (only.kind === 'image') {
+      editQueuedPhoto(0);
+    } else {
+      pendingVideoData = { name: only.name, mime: only.mime, file: only.file, b64: null };
+      document.getElementById('videoFileLabel').textContent = 'Video: ' + only.name + ' (' + (only.file.size / (1024 * 1024)).toFixed(1) + ' MB)';
+      document.getElementById('videoConfigWrap').style.display = 'block';
+    }
   } else {
     closePhotoEditor();
-    pendingVideoData = { name: file.name || 'video.mp4', mime: file.type || 'video/mp4', file: file, b64: null };
-    document.getElementById('videoFileLabel').textContent = 'Video: ' + (file.name || 'video.mp4') + ' (' + (file.size / (1024 * 1024)).toFixed(1) + ' MB)';
-    document.getElementById('videoConfigWrap').style.display = 'block';
-    inp.value = '';
+    closeVideoConfig();
+    showToast(`${files.length} archivo(s) añadido(s) a la cola`);
   }
+  inp.value = '';
 }
 
 function updateInputControlsUI(inp, force) {
@@ -3635,18 +4028,14 @@ async function poll() {
     devs = j.devices || [];
 
     if (j.ai_keys) {
-      j.ai_keys.forEach(k => {
-        const kb = document.getElementById('kb' + k.index);
-        if (kb) {
-          kb.className = 'key-badge ' + (k.available ? 'key-ok' : 'key-cool');
-          kb.textContent = k.available ? `#${k.index} OK` : `#${k.index} 429`;
-        }
-        if (!keysLoaded) {
-          const el = document.getElementById('apiKey' + k.index);
-          if (el) el.value = k.key || '';
-        }
-      });
-      keysLoaded = true;
+      if (!keysLoaded) {
+        cachedAiKeys = j.ai_keys;
+        keysLoaded = true;
+      } else {
+        j.ai_keys.forEach((k, idx) => {
+          if (cachedAiKeys[idx]) cachedAiKeys[idx].available = k.available;
+        });
+      }
     }
 
     syncDeviceSelector();
