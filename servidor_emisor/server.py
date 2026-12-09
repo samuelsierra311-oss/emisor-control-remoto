@@ -792,7 +792,7 @@ UI_HTML = r"""<!DOCTYPE html>
     align-items: center;
     justify-content: center;
   }
-  #screenStage.fs-mode #screenImg {
+  #screenStage.fs-mode #screenImg, #screenStage.fs-mode #screenCanvas {
     width: 100vw;
     height: 100vh;
     max-height: 100vh;
@@ -842,7 +842,7 @@ UI_HTML = r"""<!DOCTYPE html>
     padding: 0;
   }
   .color-dot.active { box-shadow: 0 0 0 2.5px var(--primary); }
-  #screenImg {
+  #screenImg, #screenCanvas {
     width: 100%;
     display: block;
     min-height: 240px;
@@ -1244,6 +1244,7 @@ UI_HTML = r"""<!DOCTYPE html>
       <div id="screenStage">
         <span id="stageBadge" class="stage-badge">EN VIVO · DESLIZA=MOVER · TOQUE=IZQ · MANTENER=DER</span>
         <button type="button" class="fs-exit-btn" onclick="exitFullScreenStage(event)">Salir pantalla completa ✕</button>
+        <canvas id="screenCanvas" style="display:none;"></canvas>
         <img id="screenImg" alt="Pantalla remota en vivo" draggable="false" decoding="sync">
       </div>
 
@@ -1631,7 +1632,13 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="section-label" style="margin-top:0;">Nota de audio (calidad original, LAN y Nube)</div>
+      <div class="section-label" style="margin-top:0;">Amplificador de audio (para PCs con volumen bajo)</div>
+      <div class="row" style="margin-bottom:10px;">
+        <input type="range" id="audioGainRange" min="100" max="500" step="25" value="100" style="flex:1;" oninput="setAudioGain(this.value)">
+        <span id="audioGainLbl" style="font-size:0.82rem; font-weight:700; min-width:80px; text-align:right;">100% (1.0x)</span>
+      </div>
+
+      <div class="section-label">Nota de audio (calidad original, LAN y Nube)</div>
       <div class="row">
         <button id="recAudioBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="toggleAudioRecord()">Grabar audio</button>
         <button id="sendRecAudioBtn" class="btn btn-emerald btn-sm" style="flex:1; display:none;" type="button" onclick="sendRecordedAudio()">Enviar a la PC</button>
@@ -1749,7 +1756,84 @@ let currentProfile = 'ultra';
 let emitterWs = null;
 let lanBaseUrl = '';
 let lanProbeIp = '';
+let lanWs = null;
+let lanWsIp = '';
+let pendingFrameBlob = null;
+let decodingFrame = false;
 let lanLoopTimer = null;
+let audioGain = parseFloat(localStorage.getItem('emisor_audio_gain') || '1') || 1.0;
+
+function setAudioGain(pctVal) {
+  const pct = Math.max(100, Math.min(500, parseInt(pctVal || '100', 10) || 100));
+  audioGain = pct / 100.0;
+  localStorage.setItem('emisor_audio_gain', String(audioGain));
+  const rng = document.getElementById('audioGainRange');
+  const lbl = document.getElementById('audioGainLbl');
+  if (rng && parseInt(rng.value, 10) !== pct) rng.value = pct;
+  if (lbl) lbl.textContent = pct + '% (' + audioGain.toFixed(1) + 'x)';
+  if (window.AndroidAudio && typeof window.AndroidAudio.setGain === 'function') {
+    try { window.AndroidAudio.setGain(audioGain); } catch (e) {}
+  }
+}
+setAudioGain(Math.round(audioGain * 100));
+
+function decodeNextLanFrame() {
+  if (decodingFrame || !pendingFrameBlob) return;
+  const blob = pendingFrameBlob;
+  pendingFrameBlob = null;
+  decodingFrame = true;
+  const cv = document.getElementById('screenCanvas');
+  const img = document.getElementById('screenImg');
+  if (cv && typeof createImageBitmap === 'function') {
+    createImageBitmap(blob).then(bmp => {
+      if (cv.width !== bmp.width || cv.height !== bmp.height) {
+        cv.width = bmp.width;
+        cv.height = bmp.height;
+      }
+      cv.getContext('2d').drawImage(bmp, 0, 0);
+      bmp.close();
+      cv.style.display = 'block';
+      if (img) img.style.display = 'none';
+      decodingFrame = false;
+      if (pendingFrameBlob) decodeNextLanFrame();
+    }).catch(() => {
+      decodingFrame = false;
+    });
+  } else {
+    decodingFrame = false;
+  }
+}
+
+function connectLanWs(ip) {
+  const t = tok.value.trim();
+  if (!ip || !t) return;
+  if (lanWs && lanWsIp === ip && (lanWs.readyState === 0 || lanWs.readyState === 1)) return;
+  try { if (lanWs) lanWs.close(); } catch (e) {}
+  lanWsIp = ip;
+  try {
+    const ws = new WebSocket(`ws://${ip}:8765/ws?token=${encodeURIComponent(t)}`);
+    ws.binaryType = 'blob';
+    ws.onopen = () => {
+      lanWs = ws;
+      if (localLiveActive) {
+        ws.send(JSON.stringify({ type: 'set_stream_profile', profile: currentProfile }));
+        ws.send(JSON.stringify({ type: 'set_live_view', enabled: true }));
+      }
+    };
+    ws.onmessage = (ev) => {
+      if (localLiveActive && ev.data instanceof Blob) {
+        pendingFrameBlob = ev.data;
+        decodeNextLanFrame();
+      }
+    };
+    ws.onclose = () => {
+      if (lanWs === ws) lanWs = null;
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch (e) {}
+    };
+  } catch (e) {}
+}
 let lastDevSig = '';
 let lastExtSig = '';
 let lastAppsSig = '';
@@ -1975,6 +2059,7 @@ async function probeLanIp(ip, verbose) {
       if (lanBaseUrl !== newUrl || verbose) showToast('LAN DIRECTA activa (' + ip + ')');
       lanBaseUrl = newUrl;
       lanProbeIp = ip;
+      connectLanWs(ip);
       if (info.device_id) savePcToStorage(info.device_id, info.device_name, ip);
       updateLiveAvailabilityHint();
       return true;
@@ -1997,8 +2082,8 @@ function updateLiveAvailabilityHint() {
   const el = document.getElementById('liveHintText');
   if (!el) return;
   el.textContent = lanBaseUrl
-    ? 'LAN DIRECTA lista (' + lanProbeIp + '). Pulsa "Ver pantalla en tiempo real" para transmisión instantánea.'
-    : 'Disponible solo en Red Local (LAN Directa) para transmisión instantánea sin retraso.';
+    ? 'LAN DIRECTA lista (' + lanProbeIp + '). Pulsa "Ver pantalla en tiempo real" para streaming ultra rápido.'
+    : 'Modo remoto (Nube) listo. Pulsa "Ver pantalla en tiempo real" para conectar.';
 }
 
 async function pollLanOffline() {
@@ -2044,6 +2129,12 @@ async function pollLanOffline() {
 function sendFastCmd(c) {
   const id = document.getElementById('devSel').value;
   if (!id) return;
+  if (lanWs && lanWs.readyState === 1) {
+    try {
+      lanWs.send(JSON.stringify(c));
+      return;
+    } catch (e) {}
+  }
   if (lanBaseUrl) {
     fetch(lanBaseUrl + '/api/command', {
       method: 'POST',
@@ -2232,19 +2323,35 @@ async function cmd(c) {
 }
 
 async function toggleLiveView() {
-  if (!localLiveActive && !lanBaseUrl) {
-    showToast('Pantalla en vivo disponible solo en Red Local (LAN Directa)');
-    return;
-  }
   localLiveActive = !localLiveActive;
   const img = document.getElementById('screenImg');
+  const cv = document.getElementById('screenCanvas');
   if (localLiveActive) {
-    await cmd({ type: 'set_stream_profile', profile: currentProfile });
-    await cmd({ type: 'set_live_view', enabled: true });
-    img.src = lanBaseUrl + '/api/mjpeg?token=' + encodeURIComponent(tok.value.trim()) + '&t=' + Date.now();
+    if (lanBaseUrl) {
+      connectLanWs(lanProbeIp);
+      await cmd({ type: 'set_stream_profile', profile: currentProfile });
+      await cmd({ type: 'set_live_view', enabled: true });
+      if (lanWs && lanWs.readyState === 1) {
+        if (img) { img.removeAttribute('src'); img.style.display = 'none'; }
+        if (cv) cv.style.display = 'block';
+      } else {
+        if (cv) cv.style.display = 'none';
+        if (img) {
+          img.style.display = 'block';
+          img.src = lanBaseUrl + '/api/mjpeg?token=' + encodeURIComponent(tok.value.trim()) + '&t=' + Date.now();
+        }
+      }
+    } else {
+      connectEmitterWs();
+      if (cv) cv.style.display = 'none';
+      if (img) img.style.display = 'block';
+      await cmd({ type: 'set_stream_profile', profile: currentProfile });
+      await cmd({ type: 'set_live_view', enabled: true });
+    }
   } else {
     await cmd({ type: 'set_live_view', enabled: false });
-    img.removeAttribute('src');
+    if (img) img.removeAttribute('src');
+    pendingFrameBlob = null;
   }
   const btn = document.getElementById('liveBtn');
   if (localLiveActive) {
@@ -2576,7 +2683,7 @@ function attachRelativeSurface(el, isStage) {
     accX += rawDx * sens;
     accY += rawDy * sens;
     const now = Date.now();
-    const minInterval = lanBaseUrl ? 8 : 18;
+    const minInterval = (lanWs && lanWs.readyState === 1) ? 6 : (lanBaseUrl ? 10 : 18);
     if (now - lastFlush >= minInterval) {
       lastFlush = now;
       flushMove();
@@ -2914,8 +3021,11 @@ function encodeWavB64(floatSamples, sampleRate) {
   v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true);
   v.setUint16(34, 16, true); ws(36, 'data'); v.setUint32(40, len * 2, true);
   let off = 44;
+  const g = Math.max(1.0, Math.min(5.0, audioGain || 1.0));
   for (let i = 0; i < len; i++) {
-    const s = Math.max(-1, Math.min(1, floatSamples[i]));
+    let s = floatSamples[i] * g;
+    if (g > 1.01) s = Math.tanh(s);
+    s = Math.max(-1, Math.min(1, s));
     v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
     off += 2;
   }
@@ -2976,6 +3086,7 @@ async function toggleAudioRecord() {
       window.AndroidAudio.stopRecord();
       btn.textContent = 'Procesando audio...';
     } else {
+      if (typeof window.AndroidAudio.setGain === 'function') window.AndroidAudio.setGain(audioGain);
       nativeRecActive = true;
       document.getElementById('sendRecAudioBtn').style.display = 'none';
       window.AndroidAudio.startRecord();
@@ -3093,6 +3204,7 @@ async function togglePhoneAudioLive() {
       btn.textContent = 'Audio en vivo: OFF';
       btn.className = 'btn btn-soft btn-sm';
     } else {
+      if (typeof window.AndroidAudio.setGain === 'function') window.AndroidAudio.setGain(audioGain);
       nativeLiveMicActive = true;
       connectEmitterWs();
       window.AndroidAudio.startLive(lanBaseUrl || '', tok.value.trim());
