@@ -218,6 +218,22 @@ def ws_endpoint(ws):
                 if dev_id:
                     with lock:
                         _log(f"App -> {dev_id}: {msg.get('message', '')}")
+            elif ev == "update_progress":
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    with lock:
+                        em_snap = list(emitter_sockets)
+                    pkt = json.dumps({
+                        "event": "update_progress",
+                        "device_id": dev_id,
+                        "pct": msg.get("pct", 0),
+                        "stage": msg.get("stage", ""),
+                    })
+                    for ews in em_snap:
+                        try:
+                            ews.send(pkt)
+                        except Exception:
+                            pass
     except Exception:
         pass
     finally:
@@ -1199,14 +1215,8 @@ UI_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <h2>Pantalla en tiempo real</h2>
-            <p class="card-sub">Apagada por defecto · Clic izquierdo, clic derecho y doble clic</p>
+            <p class="card-sub">Calidad máxima por defecto · Ajustable en ⚙ Configuración</p>
           </div>
-        </div>
-        <div class="seg" role="group" aria-label="Calidad de video">
-          <button type="button" id="profLow" onclick="setProfile('low')">Baja</button>
-          <button type="button" id="profBal" onclick="setProfile('balanced')">Media</button>
-          <button type="button" id="profHigh" onclick="setProfile('high')">Alta</button>
-          <button type="button" id="profUltra" class="active" onclick="setProfile('ultra')">Ultra</button>
         </div>
       </div>
 
@@ -1234,7 +1244,7 @@ UI_HTML = r"""<!DOCTYPE html>
       <div id="screenStage">
         <span id="stageBadge" class="stage-badge">EN VIVO · DESLIZA=MOVER · TOQUE=IZQ · MANTENER=DER</span>
         <button type="button" class="fs-exit-btn" onclick="exitFullScreenStage(event)">Salir pantalla completa ✕</button>
-        <img id="screenImg" alt="Pantalla remota en vivo" draggable="false">
+        <img id="screenImg" alt="Pantalla remota en vivo" draggable="false" decoding="sync">
       </div>
 
       <div id="liveControls">
@@ -1590,9 +1600,16 @@ UI_HTML = r"""<!DOCTYPE html>
         <label style="flex:0.7; min-width:95px; font-size:0.74rem; font-weight:600; color:var(--muted);">Segundos (0=fijo):
           <input type="number" id="floatTextDur" class="input" min="0" value="0" placeholder="0">
         </label>
-        <label style="flex:0.7; min-width:95px; font-size:0.74rem; font-weight:600; color:var(--muted);">Cantidad DVD (1-4):
-          <input type="number" id="floatTextCount" class="input" min="1" max="4" value="1">
+        <label style="flex:0.7; min-width:95px; font-size:0.74rem; font-weight:600; color:var(--muted);">Cantidad inicial:
+          <input type="number" id="floatTextCount" class="input" min="1" max="20" value="1">
         </label>
+      </div>
+      <div class="toggle-tile" style="margin-top:8px; margin-bottom:0; padding:9px 12px;">
+        <div class="toggle-info">
+          <strong>Duplicación (1 → 2 → 4...)</strong>
+          <span>Al cerrar cada ventana o tocar DVD se duplican hasta el límite de ⚙</span>
+        </div>
+        <input type="checkbox" id="floatTextDupChk" style="width:20px; height:20px;">
       </div>
       <div class="row" style="margin-top:8px;">
         <button class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('box')">Ventana pequeña</button>
@@ -1655,6 +1672,24 @@ UI_HTML = r"""<!DOCTYPE html>
 
     <div class="section-label">Instalador hola.exe para copiar manualmente</div>
     <button class="btn btn-emerald btn-sm btn-block" style="margin-bottom:10px;" type="button" onclick="downloadHolaExe()">Descargar hola.exe en este dispositivo</button>
+
+    <div class="section-label">Calidad de pantalla en vivo (Máxima por defecto)</div>
+    <div class="seg" role="group" aria-label="Calidad de video" style="width:100%; justify-content:space-between; margin-bottom:10px;">
+      <button type="button" id="profLow" style="flex:1;" onclick="setProfile('low')">Baja</button>
+      <button type="button" id="profBal" style="flex:1;" onclick="setProfile('balanced')">Media</button>
+      <button type="button" id="profHigh" style="flex:1;" onclick="setProfile('high')">Alta</button>
+      <button type="button" id="profUltra" style="flex:1;" class="active" onclick="setProfile('ultra')">Ultra (Máx)</button>
+    </div>
+
+    <div class="section-label">Límites de duplicación en pantalla</div>
+    <div class="row" style="margin-bottom:10px;">
+      <label style="flex:1; font-size:0.76rem; font-weight:600; color:var(--muted);">Textos flotantes (1-20):
+        <input type="number" id="cfgMaxBox" class="input" min="1" max="20" value="20">
+      </label>
+      <label style="flex:1; font-size:0.76rem; font-weight:600; color:var(--muted);">DVDs en pantalla (1-10):
+        <input type="number" id="cfgMaxDvd" class="input" min="1" max="10" value="10">
+      </label>
+    </div>
 
     <div class="section-label">Energía y receptor</div>
     <div class="power-grid" style="margin-bottom:8px;">
@@ -1839,7 +1874,9 @@ let appCfg = {
   notifOnline: true,
   notifAction: false,
   notifApp: true,
-  notifVibrate: true
+  notifVibrate: true,
+  maxBox: 20,
+  maxDvd: 10
 };
 try {
   const saved = JSON.parse(localStorage.getItem('emisor_cfg') || '{}');
@@ -1851,6 +1888,8 @@ function openSettingsModal() {
   document.getElementById('cfgNotifAction').checked = !!appCfg.notifAction;
   document.getElementById('cfgNotifApp').checked = !!appCfg.notifApp;
   document.getElementById('cfgNotifVibrate').checked = !!appCfg.notifVibrate;
+  document.getElementById('cfgMaxBox').value = Math.max(1, Math.min(20, appCfg.maxBox || 20));
+  document.getElementById('cfgMaxDvd').value = Math.max(1, Math.min(10, appCfg.maxDvd || 10));
   renderSavedPcsList();
   document.getElementById('settingsModal').style.display = 'flex';
 }
@@ -1864,7 +1903,9 @@ function saveSettingsModal() {
     notifOnline: document.getElementById('cfgNotifOnline').checked,
     notifAction: document.getElementById('cfgNotifAction').checked,
     notifApp: document.getElementById('cfgNotifApp').checked,
-    notifVibrate: document.getElementById('cfgNotifVibrate').checked
+    notifVibrate: document.getElementById('cfgNotifVibrate').checked,
+    maxBox: Math.max(1, Math.min(20, parseInt(document.getElementById('cfgMaxBox').value || '20', 10) || 20)),
+    maxDvd: Math.max(1, Math.min(10, parseInt(document.getElementById('cfgMaxDvd').value || '10', 10) || 10))
   };
   localStorage.setItem('emisor_cfg', JSON.stringify(appCfg));
   if ('Notification' in window && Notification.permission === 'default') {
@@ -1872,6 +1913,17 @@ function saveSettingsModal() {
   }
   closeSettingsModal();
   showToast('Configuración guardada');
+}
+
+let updatingDeviceId = '';
+let updatingSeenOffline = false;
+function notifyUpdateProgress(pct, stage, done) {
+  if (window.AndroidNotify && typeof window.AndroidNotify.notifyProgress === 'function') {
+    try { window.AndroidNotify.notifyProgress('Actualizando hola.exe', String(stage || (pct + '%')), parseInt(pct, 10) || 0, !!done); } catch (e) {}
+  }
+  if (done || pct === 2 || pct === 50 || pct >= 90) {
+    showToast(stage || ('Actualización: ' + pct + '%'));
+  }
 }
 
 function triggerAlert(title, body) {
@@ -1900,6 +1952,9 @@ function connectEmitterWs() {
         const curId = document.getElementById('devSel').value;
         if (msg.event === 'frame' && localLiveActive && msg.device_id === curId && msg.frame_jpeg_b64) {
           document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + msg.frame_jpeg_b64;
+        } else if (msg.event === 'update_progress' && (!updatingDeviceId || msg.device_id === updatingDeviceId)) {
+          const pct = Math.max(0, Math.min(99, parseInt(msg.pct || 0, 10) || 0));
+          notifyUpdateProgress(pct, msg.stage || ('Descargando ' + pct + '%...'), false);
         }
       } catch (e) {}
     };
@@ -1966,6 +2021,16 @@ async function pollLanOffline() {
           lanBaseUrl = `http://${ip}:8765`;
           lanProbeIp = ip;
           devs = [j.device];
+          if (updatingDeviceId && j.device.device_id === updatingDeviceId) {
+            const us = j.device.update_status;
+            if (us && us.active) {
+              notifyUpdateProgress(us.pct || 10, us.stage || 'Actualizando...', false);
+            } else if (updatingSeenOffline) {
+              updatingDeviceId = '';
+              updatingSeenOffline = false;
+              notifyUpdateProgress(100, '¡hola.exe actualizado correctamente!', true);
+            }
+          }
           syncDeviceSelector();
           draw();
           return true;
@@ -2316,9 +2381,13 @@ function uninstallReceptor() {
 
 function updateReceptorRemote() {
   const autoUrl = 'https://github.com/samuelsierra311-oss/emisor-control-remoto/releases/latest/download/hola.exe';
+  const curId = document.getElementById('devSel').value;
+  if (!curId) { showToast('Selecciona un dispositivo primero'); return; }
   if (confirm('¿Actualizar hola.exe automáticamente en la PC a la última versión?')) {
+    updatingDeviceId = curId;
+    updatingSeenOffline = false;
+    notifyUpdateProgress(2, 'Iniciando descarga de hola.exe en la PC...', false);
     cmd({ type: 'update_receptor', download_url: autoUrl });
-    showToast('Actualizando hola.exe en la PC...');
   }
 }
 
@@ -2708,13 +2777,46 @@ function applyCanvasCrop() {
   showToast('Recorte aplicado');
 }
 
+function uploadBinaryMediaLan(blobOrFile, filename, mime, mode, startSec, durSec, onDone) {
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', lanBaseUrl + '/api/upload_media', true);
+  xhr.setRequestHeader('Authorization', 'Bearer ' + tok.value.trim());
+  xhr.setRequestHeader('X-Filename', filename || 'media.bin');
+  xhr.setRequestHeader('X-Mime', mime || 'application/octet-stream');
+  xhr.setRequestHeader('X-Widget-Mode', mode || 'desktop_widget');
+  xhr.setRequestHeader('X-Start-Sec', String(startSec || 0));
+  xhr.setRequestHeader('X-Duration-Sec', String(durSec || 0));
+  xhr.upload.onprogress = (ev) => {
+    if (ev.lengthComputable) {
+      const pct = Math.round((ev.loaded / ev.total) * 100);
+      showToast('Enviando a la PC: ' + pct + '%');
+    }
+  };
+  xhr.onload = () => {
+    if (xhr.status >= 200 && xhr.status < 300) onDone(true);
+    else onDone(false);
+  };
+  xhr.onerror = () => onDone(false);
+  xhr.send(blobOrFile);
+}
+
 async function sendEditedPhoto() {
   renderCompositeCanvas();
   const cv = document.getElementById('photoCanvas');
-  const dataUrl = cv.toDataURL('image/jpeg', 0.9);
-  const b64 = dataUrl.split(',')[1];
   const mode = document.getElementById('widgetModeSel').value;
   const dur = Math.max(0, parseInt(document.getElementById('widgetDurationInp').value || '0', 10) || 0);
+  if (lanBaseUrl && cv.toBlob) {
+    showToast('Enviando foto a la PC...');
+    cv.toBlob(blob => {
+      if (!blob) return;
+      uploadBinaryMediaLan(blob, edFileName, 'image/jpeg', mode, 0, dur, ok => {
+        showToast(ok ? 'Foto mostrada en la PC' : 'Error al enviar foto');
+      });
+    }, 'image/jpeg', 0.92);
+    return;
+  }
+  const dataUrl = cv.toDataURL('image/jpeg', 0.9);
+  const b64 = dataUrl.split(',')[1];
   showToast('Enviando foto a la PC...');
   await cmd({
     type: 'show_media',
@@ -2737,12 +2839,44 @@ async function sendSelectedVideo() {
   const startSec = Math.max(0, parseFloat(document.getElementById('vidStartInp').value || '0') || 0);
   const durSec = Math.max(0, parseInt(document.getElementById('vidDurInp').value || '0', 10) || 0);
   const mode = document.getElementById('vidModeSel').value;
+  if (lanBaseUrl && pendingVideoData.file) {
+    showToast('Subiendo video a la PC (se reproducirá al finalizar)...');
+    uploadBinaryMediaLan(
+      pendingVideoData.file,
+      pendingVideoData.name,
+      pendingVideoData.mime,
+      mode,
+      startSec,
+      durSec,
+      ok => {
+        showToast(ok ? 'Video subido y reproduciéndose en la PC' : 'Error al subir video por LAN');
+        if (ok) closeVideoConfig();
+      }
+    );
+    return;
+  }
+  const file = pendingVideoData.file;
+  if (file && file.size > 28 * 1024 * 1024) {
+    showToast('Sin LAN Directa el video no puede superar 28 MB');
+    return;
+  }
   showToast('Enviando video a la PC...');
+  let b64 = pendingVideoData.b64;
+  if (!b64 && file) {
+    b64 = await new Promise((resolve) => {
+      const rd = new FileReader();
+      rd.onload = () => {
+        const s = String(rd.result || '');
+        resolve(s.includes(',') ? s.split(',')[1] : s);
+      };
+      rd.readAsDataURL(file);
+    });
+  }
   await cmd({
     type: 'show_media',
     filename: pendingVideoData.name,
     mime: pendingVideoData.mime,
-    data_b64: pendingVideoData.b64,
+    data_b64: b64,
     widget_mode: mode,
     start_sec: startSec,
     duration_sec: durSec
@@ -2755,8 +2889,11 @@ function sendFloatingText(mode) {
   const txt = document.getElementById('floatTextInp').value.trim();
   if (!txt) { showToast('Escribe un texto primero'); return; }
   const dur = Math.max(0, parseInt(document.getElementById('floatTextDur').value || '0', 10) || 0);
-  const cnt = Math.max(1, Math.min(4, parseInt((document.getElementById('floatTextCount') || {}).value || '1', 10) || 1));
-  cmd({ type: 'show_text_widget', text: txt, mode: mode, duration_sec: dur, count: cnt });
+  const hardMax = mode === 'dvd' ? 10 : 20;
+  const maxLim = Math.max(1, Math.min(hardMax, mode === 'dvd' ? (appCfg.maxDvd || 10) : (appCfg.maxBox || 20)));
+  const cnt = Math.max(1, Math.min(maxLim, parseInt((document.getElementById('floatTextCount') || {}).value || '1', 10) || 1));
+  const dup = !!(document.getElementById('floatTextDupChk') && document.getElementById('floatTextDupChk').checked);
+  cmd({ type: 'show_text_widget', text: txt, mode: mode, duration_sec: dur, count: cnt, duplicate: dup, max_limit: maxLim });
   showToast(mode === 'dvd' ? 'Texto DVD enviado' : 'Texto flotante enviado');
 }
 
@@ -2788,31 +2925,65 @@ function encodeWavB64(floatSamples, sampleRate) {
   return btoa(bin);
 }
 
-let recCtx = null, recStream = null, recProc = null, recChunks = [], recRate = 44100, recordedWavB64 = '';
+let recCtx = null, recStream = null, recProc = null, recChunks = [], recRate = 44100, recordedWavB64 = '', nativeRecActive = false;
 async function getRawAudioStream() {
   try {
     return await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-        channelCount: 1,
-        sampleRate: 44100
-      }
-    });
-  } catch (e) {
-    return await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
     });
+  } catch (e) {
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
   }
 }
 function createRawAudioCtx() {
   const AC = window.AudioContext || window.webkitAudioContext;
-  try { return new AC({ sampleRate: 44100 }); } catch (e) { return new AC(); }
+  return new AC();
 }
+
+window.onNativeAudioRecorded = function(b64) {
+  nativeRecActive = false;
+  const btn = document.getElementById('recAudioBtn');
+  btn.textContent = 'Grabar audio';
+  btn.className = 'btn btn-primary btn-sm';
+  if (!b64) { showToast('No se capturó audio'); return; }
+  recordedWavB64 = b64;
+  const player = document.getElementById('audioPreviewPlayer');
+  player.src = 'data:audio/wav;base64,' + recordedWavB64;
+  player.style.display = 'block';
+  document.getElementById('sendRecAudioBtn').style.display = 'inline-flex';
+  showToast('Audio listo: puedes escucharlo antes de enviarlo');
+};
+
+window.onNativeAudioError = function(msg) {
+  nativeRecActive = false;
+  nativeLiveMicActive = false;
+  const rBtn = document.getElementById('recAudioBtn');
+  if (rBtn) { rBtn.textContent = 'Grabar audio'; rBtn.className = 'btn btn-primary btn-sm'; }
+  const lBtn = document.getElementById('phoneMicBtn');
+  if (lBtn) { lBtn.textContent = 'Audio en vivo: OFF'; lBtn.className = 'btn btn-soft btn-sm'; }
+  showToast(msg || 'Permiso de micrófono requerido');
+};
+
+window.onNativeLiveAudioChunk = function(b64) {
+  if (!b64) return;
+  sendFastCmd({ type: 'play_audio', filename: 'live.wav', data_b64: b64 });
+};
 
 async function toggleAudioRecord() {
   const btn = document.getElementById('recAudioBtn');
+  if (window.AndroidAudio && typeof window.AndroidAudio.startRecord === 'function') {
+    if (nativeRecActive) {
+      window.AndroidAudio.stopRecord();
+      btn.textContent = 'Procesando audio...';
+    } else {
+      nativeRecActive = true;
+      document.getElementById('sendRecAudioBtn').style.display = 'none';
+      window.AndroidAudio.startRecord();
+      btn.textContent = 'Detener grabación';
+      btn.className = 'btn btn-danger btn-sm';
+    }
+    return;
+  }
   if (recProc) {
     try { recProc.disconnect(); } catch (_) {}
     try { recStream.getTracks().forEach(t => t.stop()); } catch (_) {}
@@ -2840,17 +3011,20 @@ async function toggleAudioRecord() {
     recRate = recCtx.sampleRate || 44100;
     const src = recCtx.createMediaStreamSource(recStream);
     recProc = recCtx.createScriptProcessor(4096, 1, 1);
+    const zeroGain = recCtx.createGain();
+    zeroGain.gain.value = 0;
     recChunks = [];
     recProc.onaudioprocess = e => {
       recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
     };
     src.connect(recProc);
-    recProc.connect(recCtx.destination);
+    recProc.connect(zeroGain);
+    zeroGain.connect(recCtx.destination);
     btn.textContent = 'Detener grabación';
     btn.className = 'btn btn-danger btn-sm';
     document.getElementById('sendRecAudioBtn').style.display = 'none';
   } catch (e) {
-    showToast('Permiso de micrófono requerido');
+    showToast('Error al iniciar micrófono: ' + (e.message || 'permiso requerido'));
   }
 }
 
@@ -2909,9 +3083,25 @@ async function togglePhoneCamLive() {
   }
 }
 
-let liveMicCtx = null, liveMicStream = null, liveMicProc = null, liveMicBuf = [], liveMicTimer = null;
+let liveMicCtx = null, liveMicStream = null, liveMicProc = null, liveMicBuf = [], liveMicTimer = null, nativeLiveMicActive = false;
 async function togglePhoneAudioLive() {
   const btn = document.getElementById('phoneMicBtn');
+  if (window.AndroidAudio && typeof window.AndroidAudio.startLive === 'function') {
+    if (nativeLiveMicActive) {
+      nativeLiveMicActive = false;
+      window.AndroidAudio.stopLive();
+      btn.textContent = 'Audio en vivo: OFF';
+      btn.className = 'btn btn-soft btn-sm';
+    } else {
+      nativeLiveMicActive = true;
+      connectEmitterWs();
+      window.AndroidAudio.startLive(lanBaseUrl || '', tok.value.trim());
+      btn.textContent = 'Audio en vivo: ON';
+      btn.className = 'btn btn-danger btn-sm';
+      showToast(lanBaseUrl ? 'Audio en vivo ULTRA RÁPIDO (LAN)' : 'Audio en vivo activo (Nube)');
+    }
+    return;
+  }
   if (liveMicProc) {
     clearInterval(liveMicTimer); liveMicTimer = null;
     try { liveMicProc.disconnect(); } catch (_) {}
@@ -2930,10 +3120,13 @@ async function togglePhoneAudioLive() {
     const rate = liveMicCtx.sampleRate || 44100;
     const src = liveMicCtx.createMediaStreamSource(liveMicStream);
     liveMicProc = liveMicCtx.createScriptProcessor(4096, 1, 1);
+    const zeroGain = liveMicCtx.createGain();
+    zeroGain.gain.value = 0;
     liveMicBuf = [];
     liveMicProc.onaudioprocess = e => { liveMicBuf.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
     src.connect(liveMicProc);
-    liveMicProc.connect(liveMicCtx.destination);
+    liveMicProc.connect(zeroGain);
+    zeroGain.connect(liveMicCtx.destination);
     liveMicTimer = setInterval(() => {
       if (!liveMicBuf.length) return;
       const chunks = liveMicBuf; liveMicBuf = [];
@@ -2942,26 +3135,28 @@ async function togglePhoneAudioLive() {
       let p = 0; chunks.forEach(c => { merged.set(c, p); p += c.length; });
       const b64 = encodeWavB64(merged, rate);
       sendFastCmd({ type: 'play_audio', filename: 'live.wav', data_b64: b64 });
-    }, 1000);
+    }, lanBaseUrl ? 280 : 750);
     btn.textContent = 'Audio en vivo: ON';
     btn.className = 'btn btn-danger btn-sm';
   } catch (e) {
-    showToast('Permiso de micrófono requerido');
+    showToast('Error al iniciar micrófono: ' + (e.message || 'permiso requerido'));
   }
 }
 
 function uploadMediaFile(inp) {
   const file = inp.files && inp.files[0];
   if (!file) return;
-  if (file.size > 15 * 1024 * 1024) {
-    showToast('El archivo supera 15 MB');
+  const maxBytes = lanBaseUrl ? (80 * 1024 * 1024) : (28 * 1024 * 1024);
+  if (file.size > maxBytes) {
+    showToast('El archivo supera ' + (lanBaseUrl ? '80 MB' : '28 MB'));
     inp.value = '';
     return;
   }
-  const reader = new FileReader();
-  reader.onload = async () => {
-    const res = String(reader.result || '');
-    if ((file.type || '').startsWith('image/')) {
+  const lowName = (file.name || '').toLowerCase();
+  const isImage = (file.type || '').startsWith('image/') || /\.(jpe?g|png|webp|bmp|gif)$/.test(lowName);
+  if (isImage) {
+    const reader = new FileReader();
+    reader.onload = () => {
       closeVideoConfig();
       edFileName = (file.name || 'foto').replace(/\.[^.]+$/, '') + '.jpg';
       const img = new Image();
@@ -2971,17 +3166,17 @@ function uploadMediaFile(inp) {
         setEditorTool('draw');
         loadImgIntoCanvas(img);
       };
-      img.src = res;
-    } else {
-      closePhotoEditor();
-      const b64 = res.includes(',') ? res.split(',')[1] : res;
-      pendingVideoData = { name: file.name || 'video.mp4', mime: file.type || 'video/mp4', b64 };
-      document.getElementById('videoFileLabel').textContent = 'Video: ' + (file.name || 'video.mp4');
-      document.getElementById('videoConfigWrap').style.display = 'block';
-    }
+      img.src = String(reader.result || '');
+      inp.value = '';
+    };
+    reader.readAsDataURL(file);
+  } else {
+    closePhotoEditor();
+    pendingVideoData = { name: file.name || 'video.mp4', mime: file.type || 'video/mp4', file: file, b64: null };
+    document.getElementById('videoFileLabel').textContent = 'Video: ' + (file.name || 'video.mp4') + ' (' + (file.size / (1024 * 1024)).toFixed(1) + ' MB)';
+    document.getElementById('videoConfigWrap').style.display = 'block';
     inp.value = '';
-  };
-  reader.readAsDataURL(file);
+  }
 }
 
 function updateInputControlsUI(inp, force) {
@@ -3176,6 +3371,16 @@ async function poll() {
     syncDeviceSelector();
     draw();
     devs.forEach(d => {
+      if (updatingDeviceId && d.device_id === updatingDeviceId) {
+        if (!d.online) {
+          updatingSeenOffline = true;
+          notifyUpdateProgress(97, 'Instalando nueva versión en la PC...', false);
+        } else if (updatingSeenOffline) {
+          updatingDeviceId = '';
+          updatingSeenOffline = false;
+          notifyUpdateProgress(100, '¡hola.exe actualizado correctamente!', true);
+        }
+      }
       const prev = prevOnlineMap[d.device_id];
       if (prev !== undefined && prev !== !!d.online && appCfg.notifOnline) {
         triggerAlert(d.device_name, d.online ? 'Equipo EN LÍNEA' : 'Equipo DESCONECTADO');
