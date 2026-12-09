@@ -346,9 +346,11 @@ UI_HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     --bg: #FFFCE8;
-    --bg-accent: #FDF6D2;
+    --bg-grad: radial-gradient(circle at top right, #FFF9D6 0%, #FFFCE8 52%, #FFFDF2 100%);
+    --topbar-bg: rgba(255, 252, 232, 0.88);
     --surface: #FFFFFF;
     --surface-soft: #FAF8EE;
+    --surface-hover: #F3EFE0;
     --border: #E8E1C5;
     --border-strong: #D5CCB0;
     --ink: #111827;
@@ -368,12 +370,35 @@ UI_HTML = r"""<!DOCTYPE html>
     --danger: #DC2626;
     --danger-hover: #B91C1C;
     --danger-soft: #FEF2F2;
-    --slate: #1E293B;
-    --radius-lg: 18px;
-    --radius-md: 12px;
-    --radius-sm: 9px;
-    --shadow-sm: 0 2px 8px rgba(17, 24, 39, 0.04);
-    --shadow-md: 0 10px 28px rgba(17, 24, 39, 0.06);
+    --radius-lg: 20px;
+    --radius-md: 13px;
+    --radius-sm: 10px;
+    --shadow-sm: 0 2px 8px rgba(17, 24, 39, 0.05);
+    --shadow-md: 0 12px 30px rgba(17, 24, 39, 0.07);
+  }
+  html[data-theme="dark"] {
+    --bg: #0B1120;
+    --bg-grad: radial-gradient(circle at top right, #172554 0%, #0B1120 48%, #070B14 100%);
+    --topbar-bg: rgba(11, 17, 32, 0.88);
+    --surface: #151F32;
+    --surface-soft: #1E293B;
+    --surface-hover: #283548;
+    --border: #263449;
+    --border-strong: #374963;
+    --ink: #F8FAFC;
+    --ink-2: #CBD5E1;
+    --muted: #94A3B8;
+    --primary: #3B82F6;
+    --primary-hover: #2563EB;
+    --primary-soft: rgba(59, 130, 246, 0.16);
+    --emerald: #10B981;
+    --emerald-hover: #059669;
+    --emerald-soft: rgba(16, 185, 129, 0.16);
+    --emerald-ink: #6EE7B7;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --danger-soft: rgba(239, 68, 68, 0.16);
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 14px 34px rgba(0, 0, 0, 0.45);
   }
 
   * { box-sizing: border-box; }
@@ -383,11 +408,12 @@ UI_HTML = r"""<!DOCTYPE html>
     padding: 0;
     overflow-x: hidden;
     max-width: 100vw;
-    background: radial-gradient(circle at top right, #FFF9D6 0%, var(--bg) 52%, #FFFDF2 100%);
+    background: var(--bg-grad);
     color: var(--ink);
     font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
     min-height: 100vh;
+    transition: background .2s ease, color .2s ease;
   }
 
   /* Top Navigation Bar */
@@ -395,9 +421,9 @@ UI_HTML = r"""<!DOCTYPE html>
     position: sticky;
     top: 0;
     z-index: 40;
-    background: rgba(255, 252, 232, 0.88);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    background: var(--topbar-bg);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--border);
   }
   .topbar-inner {
@@ -629,13 +655,15 @@ UI_HTML = r"""<!DOCTYPE html>
     color: var(--ink);
     border-color: var(--border-strong);
   }
-  .btn-soft:hover { background: #F3EFE0; }
+  .btn-soft:hover { background: var(--surface-hover); }
   .btn-outline-danger {
     background: var(--danger-soft);
     color: #991B1B;
     border-color: #FECACA;
   }
+  html[data-theme="dark"] .btn-outline-danger { color: #FCA5A5; border-color: rgba(239, 68, 68, 0.35); }
   .btn-outline-danger:hover { background: #FEE2E2; }
+  html[data-theme="dark"] .btn-outline-danger:hover { background: rgba(239, 68, 68, 0.25); }
   .btn-sm { padding: 7px 11px; font-size: 0.8rem; }
   .btn-block { width: 100%; }
 
@@ -644,7 +672,7 @@ UI_HTML = r"""<!DOCTYPE html>
     padding: 10px 13px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-strong);
-    background: #FFFFFF;
+    background: var(--surface);
     color: var(--ink);
     font-family: inherit;
     font-size: 0.9rem;
@@ -693,7 +721,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
   /* Live Screen Area */
   .off-placeholder {
-    background: linear-gradient(180deg, var(--surface-soft) 0%, #F7F3DF 100%);
+    background: var(--surface-soft);
     border: 1.5px dashed var(--border-strong);
     border-radius: var(--radius-md);
     padding: 44px 20px;
@@ -935,14 +963,14 @@ UI_HTML = r"""<!DOCTYPE html>
   }
   .msg-ai {
     align-self: flex-start;
-    background: #FFFFFF;
+    background: var(--surface);
     color: var(--ink);
     border: 1px solid var(--border);
     border-bottom-left-radius: 4px;
   }
   .msg-sys {
     align-self: center;
-    background: #F3EFE0;
+    background: var(--surface-hover);
     color: var(--ink-2);
     font-size: 0.78rem;
     font-weight: 600;
@@ -1142,14 +1170,6 @@ UI_HTML = r"""<!DOCTYPE html>
 
     <div class="top-controls">
       <div class="field-inline">
-        <label for="tok">Token</label>
-        <input type="password" id="tok" placeholder="Token secreto" autocomplete="off">
-        <button class="icon-btn" type="button" onclick="toggleTokenVis()" title="Mostrar u ocultar token" aria-label="Mostrar token">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-        </button>
-      </div>
-
-      <div class="field-inline">
         <label for="devSel">Equipo</label>
         <select id="devSel" onchange="draw()">
           <option value="">Sin dispositivos</option>
@@ -1160,7 +1180,8 @@ UI_HTML = r"""<!DOCTYPE html>
         <span class="dot"></span>
         <span>Esperando conexión...</span>
       </div>
-      <button class="icon-btn" type="button" onclick="openSettingsModal()" title="Configuración y Notificaciones" aria-label="Configuración" style="width:40px; height:40px; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-sm);">
+      <button id="themeBtn" class="icon-btn" type="button" onclick="toggleThemeMode()" title="Cambiar modo claro/oscuro" aria-label="Modo claro u oscuro" style="width:40px; height:40px; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-sm); font-size:1.05rem;">🌙</button>
+      <button class="icon-btn" type="button" onclick="openSettingsModal()" title="Configuración, Token, Energía y Notificaciones" aria-label="Configuración" style="width:40px; height:40px; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-sm);">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>
     </div>
@@ -1170,7 +1191,7 @@ UI_HTML = r"""<!DOCTYPE html>
 <main class="container">
   <!-- LEFT COLUMN: LIVE SCREEN & SYSTEM DETAILS -->
   <section class="col">
-    <article class="card">
+    <article class="card" data-tab="pantalla">
       <div class="card-head">
         <div class="card-title-wrap">
           <div class="card-icon">
@@ -1207,7 +1228,7 @@ UI_HTML = r"""<!DOCTYPE html>
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
         </div>
         <strong>Pantalla en vivo apagada</strong>
-        <span>El receptor no envía capturas hasta que pulses "Ver pantalla en tiempo real".</span>
+        <span id="liveHintText">Disponible solo en Red Local (LAN Directa) para transmisión instantánea sin retraso.</span>
       </div>
 
       <div id="screenStage">
@@ -1262,7 +1283,7 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
     </article>
 
-    <article class="card">
+    <article class="card" data-tab="sistema">
       <div class="card-head">
         <div class="card-title-wrap">
           <div class="card-icon">
@@ -1284,7 +1305,7 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
     </article>
 
-    <article class="card">
+    <article class="card" data-tab="registro">
       <div class="card-head" style="margin-bottom:10px;">
         <div class="card-title-wrap">
           <div class="card-icon">
@@ -1300,9 +1321,9 @@ UI_HTML = r"""<!DOCTYPE html>
     </article>
   </section>
 
-  <!-- RIGHT COLUMN: AI CHAT, INPUTS, DESKTOPS, POWER -->
+  <!-- RIGHT COLUMN: AI CHAT, INPUTS, CONTROL -->
   <section class="col">
-    <article class="card">
+    <article class="card" data-tab="ia">
       <div class="card-head">
         <div class="card-title-wrap">
           <div class="card-icon" style="color: var(--amber);">
@@ -1358,15 +1379,15 @@ UI_HTML = r"""<!DOCTYPE html>
       </details>
     </article>
 
-    <article class="card">
+    <article class="card" data-tab="control">
       <div class="card-head">
         <div class="card-title-wrap">
           <div class="card-icon">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
           </div>
           <div>
-            <h2>Entradas nativas y escritorios</h2>
-            <p class="card-sub">Bloqueo de mouse/teclado locales y escritorios virtuales</p>
+            <h2>Entradas nativas</h2>
+            <p class="card-sub">Bloqueo independiente de mouse y teclado locales en la PC</p>
           </div>
         </div>
       </div>
@@ -1388,39 +1409,6 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
     </article>
 
-    <article class="card">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--danger);">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
-          </div>
-          <div>
-            <h2>Energía y receptor</h2>
-            <p class="card-sub">Acciones de sesión, energía y cierre remoto del receptor</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="power-grid">
-        <button class="btn btn-soft" type="button" onclick="lockPc()">Bloquear PC</button>
-        <button class="btn btn-soft" type="button" onclick="powerAction('sleep', 'suspender la PC')">Suspender</button>
-        <button class="btn btn-amber" type="button" onclick="powerAction('restart', 'reiniciar la PC')">Reiniciar PC</button>
-        <button class="btn btn-danger" type="button" onclick="powerAction('shutdown', 'apagar la PC')">Apagar PC</button>
-      </div>
-
-      <div class="danger-zone">
-        <button class="btn btn-primary btn-block" style="margin-bottom:8px;" type="button" onclick="updateReceptorRemote()">
-          Actualizar hola.exe en la PC (automático)
-        </button>
-        <button class="btn btn-outline-danger btn-block" type="button" onclick="stopReceptor()">
-          Apagar receptor en la PC (solo desde emisor)
-        </button>
-        <button class="btn btn-danger btn-block" style="margin-top:8px;" type="button" onclick="uninstallReceptor()">
-          Desinstalar receptor de la PC
-        </button>
-      </div>
-    </article>
-
     <article class="card" data-tab="control">
       <div class="card-head">
         <div class="card-title-wrap">
@@ -1429,25 +1417,56 @@ UI_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <h2>Volumen, Brillo y Pantalla PC</h2>
-            <p class="card-sub">Control de audio, brillo y encendido de pantalla física</p>
+            <p class="card-sub">Control preciso de volumen, brillo y monitor físico</p>
           </div>
         </div>
       </div>
-      <div class="section-label" style="margin-top:0;">Volumen</div>
-      <div class="row row-stretch">
-        <button class="btn btn-soft btn-sm" type="button" onclick="sendVol('down')">Bajar -</button>
+      <div class="section-label" style="margin-top:0;">Volumen del sistema</div>
+      <div class="row" style="margin-bottom:8px;">
+        <input type="range" id="volRange" min="0" max="100" value="60" style="flex:1;" oninput="document.getElementById('volValLbl').textContent=this.value+'%';" onchange="sendVolLevel(this.value)">
+        <span id="volValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">60%</span>
         <button class="btn btn-soft btn-sm" type="button" onclick="sendVol('mute')">Silenciar</button>
-        <button class="btn btn-primary btn-sm" type="button" onclick="sendVol('up')">Subir +</button>
       </div>
       <div class="section-label">Brillo de pantalla</div>
       <div class="row">
-        <input type="range" id="brightRange" min="10" max="100" value="70" style="flex:1;" onchange="sendBrightness(this.value)">
+        <input type="range" id="brightRange" min="10" max="100" value="70" style="flex:1;" oninput="document.getElementById('brightValLbl').textContent=this.value+'%';" onchange="sendBrightness(this.value)">
         <span id="brightValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">70%</span>
       </div>
       <div class="section-label">Pantalla física de la PC</div>
       <div class="row row-stretch">
         <button class="btn btn-outline-danger btn-sm" type="button" onclick="setMonitorPower(false)">Apagar pantalla PC</button>
         <button class="btn btn-emerald btn-sm" type="button" onclick="setMonitorPower(true)">Encender pantalla PC</button>
+      </div>
+    </article>
+
+    <article class="card" data-tab="control">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--emerald);">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 2l3 7h7l-5.5 4.2 2 7L12 16l-6.5 4.2 2-7L2 9h7z"/></svg>
+          </div>
+          <div>
+            <h2>Control Rápido y Multimedia</h2>
+            <p class="card-sub">Atajos útiles de Windows, reproducción y portapapeles</p>
+          </div>
+        </div>
+      </div>
+      <div class="section-label" style="margin-top:0;">Multimedia</div>
+      <div class="row row-stretch" style="margin-bottom:10px;">
+        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('media_prev')">⏮ Anterior</button>
+        <button class="btn btn-primary btn-sm" type="button" onclick="quickCtrl('media_play_pause')">⏯ Play / Pausa</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('media_next')">Siguiente ⏭</button>
+      </div>
+      <div class="section-label">Acciones de Windows</div>
+      <div class="power-grid" style="margin-bottom:10px;">
+        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('show_desktop')">Mostrar escritorio</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('task_manager')">Admin. de tareas</button>
+        <button class="btn btn-outline-danger btn-sm" style="grid-column:1/-1;" type="button" onclick="quickCtrl('close_window')">Cerrar ventana activa (Alt+F4)</button>
+      </div>
+      <div class="section-label">Enviar texto al portapapeles de la PC</div>
+      <div class="row">
+        <input class="input" type="text" id="clipInp" style="flex:1;" placeholder="Texto o link para copiar en la PC..." onkeydown="if(event.key==='Enter'){sendClipboard();}">
+        <button class="btn btn-emerald btn-sm" type="button" onclick="sendClipboard()">Copiar en PC</button>
       </div>
     </article>
 
@@ -1568,7 +1587,14 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
       <input class="input" type="text" id="floatTextInp" placeholder="Escribe el texto que aparecerá en la PC..." onkeydown="if(event.key==='Enter'){sendFloatingText('box');}">
       <div class="row" style="margin-top:8px;">
-        <input type="number" id="floatTextDur" class="input" style="flex:0.7; min-width:100px;" min="0" value="0" placeholder="Seg (0=fijo)">
+        <label style="flex:0.7; min-width:95px; font-size:0.74rem; font-weight:600; color:var(--muted);">Segundos (0=fijo):
+          <input type="number" id="floatTextDur" class="input" min="0" value="0" placeholder="0">
+        </label>
+        <label style="flex:0.7; min-width:95px; font-size:0.74rem; font-weight:600; color:var(--muted);">Cantidad DVD (1-4):
+          <input type="number" id="floatTextCount" class="input" min="1" max="4" value="1">
+        </label>
+      </div>
+      <div class="row" style="margin-top:8px;">
         <button class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('box')">Ventana pequeña</button>
         <button class="btn btn-amber btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('dvd')">Rebotar (DVD)</button>
       </div>
@@ -1583,12 +1609,12 @@ UI_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <h2>Audio y Cámara del teléfono → PC</h2>
-            <p class="card-sub">Graba audio para escucharlo antes de enviar, o transmite cámara y audio en vivo</p>
+            <p class="card-sub">Audio sin filtros en todos los modos · Cámara en vivo solo en LAN Directa</p>
           </div>
         </div>
       </div>
 
-      <div class="section-label" style="margin-top:0;">Nota de audio (con vista previa)</div>
+      <div class="section-label" style="margin-top:0;">Nota de audio (calidad original, LAN y Nube)</div>
       <div class="row">
         <button id="recAudioBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="toggleAudioRecord()">Grabar audio</button>
         <button id="sendRecAudioBtn" class="btn btn-emerald btn-sm" style="flex:1; display:none;" type="button" onclick="sendRecordedAudio()">Enviar a la PC</button>
@@ -1597,7 +1623,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
       <div class="section-label">Transmisión en tiempo real hacia la PC</div>
       <div class="row row-stretch">
-        <button id="phoneCamBtn" class="btn btn-amber btn-sm" type="button" onclick="togglePhoneCamLive()">Cámara en vivo: OFF</button>
+        <button id="phoneCamBtn" class="btn btn-amber btn-sm" type="button" onclick="togglePhoneCamLive()">Cámara en vivo (LAN): OFF</button>
         <button id="flipCamBtn" class="btn btn-soft btn-sm" type="button" onclick="flipPhoneCam()">Cambiar cámara</button>
         <button id="phoneMicBtn" class="btn btn-soft btn-sm" type="button" onclick="togglePhoneAudioLive()">Audio en vivo: OFF</button>
       </div>
@@ -1606,19 +1632,44 @@ UI_HTML = r"""<!DOCTYPE html>
   </section>
 </main>
 
-<div id="settingsModal" style="display:none; position:fixed; inset:0; z-index:9998; background:rgba(17,24,39,0.52); backdrop-filter:blur(4px); align-items:center; justify-content:center; padding:16px;">
-  <div class="card" style="width:100%; max-width:440px; max-height:90vh; overflow-y:auto;">
+<div id="settingsModal" style="display:none; position:fixed; inset:0; z-index:9998; background:rgba(15,23,42,0.58); backdrop-filter:blur(5px); align-items:center; justify-content:center; padding:16px;">
+  <div class="card" style="width:100%; max-width:460px; max-height:90vh; overflow-y:auto;">
     <div class="card-head">
       <div class="card-title-wrap">
         <div class="card-icon">⚙</div>
         <div>
-          <h2>Configuración y Notificaciones</h2>
-          <p class="card-sub">Ajusta alertas en tiempo real de la PC receptora</p>
+          <h2>Configuración, Energía y Equipos</h2>
+          <p class="card-sub">Conexión LAN sin internet, energía, descargas y alertas</p>
         </div>
       </div>
       <button class="btn btn-soft btn-sm" type="button" onclick="closeSettingsModal()">Cerrar</button>
     </div>
 
+    <div class="section-label" style="margin-top:0;">Conexión LAN sin internet y Equipos guardados</div>
+    <div class="row" style="margin-bottom:8px;">
+      <input class="input" type="text" id="manualLanIp" style="flex:1;" placeholder="IP LAN de la PC (ej: 192.168.1.50)">
+      <button class="btn btn-primary btn-sm" type="button" onclick="connectManualLanIp()">Conectar IP</button>
+      <button class="btn btn-soft btn-sm" type="button" onclick="scanLanSubnet()">Buscar LAN</button>
+    </div>
+    <div id="savedPcsList" style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
+
+    <div class="section-label">Instalador hola.exe para copiar manualmente</div>
+    <button class="btn btn-emerald btn-sm btn-block" style="margin-bottom:10px;" type="button" onclick="downloadHolaExe()">Descargar hola.exe en este dispositivo</button>
+
+    <div class="section-label">Energía y receptor</div>
+    <div class="power-grid" style="margin-bottom:8px;">
+      <button class="btn btn-soft btn-sm" type="button" onclick="lockPc()">Bloquear PC</button>
+      <button class="btn btn-soft btn-sm" type="button" onclick="powerAction('sleep', 'suspender la PC')">Suspender</button>
+      <button class="btn btn-amber btn-sm" type="button" onclick="powerAction('restart', 'reiniciar la PC')">Reiniciar PC</button>
+      <button class="btn btn-danger btn-sm" type="button" onclick="powerAction('shutdown', 'apagar la PC')">Apagar PC</button>
+    </div>
+    <button class="btn btn-primary btn-sm btn-block" style="margin-bottom:6px;" type="button" onclick="updateReceptorRemote()">Actualizar hola.exe en la PC (automático)</button>
+    <div class="row row-stretch" style="margin-bottom:10px;">
+      <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopReceptor()">Apagar receptor</button>
+      <button class="btn btn-danger btn-sm" type="button" onclick="uninstallReceptor()">Desinstalar receptor</button>
+    </div>
+
+    <div class="section-label">Notificaciones</div>
     <div class="toggle-tile">
       <div class="toggle-info"><strong>Equipo en línea / desconectado</strong><span>Avisar cuando la PC con hola.exe se conecta o apaga</span></div>
       <input type="checkbox" id="cfgNotifOnline" style="width:20px; height:20px;">
@@ -1634,6 +1685,12 @@ UI_HTML = r"""<!DOCTYPE html>
     <div class="toggle-tile">
       <div class="toggle-info"><strong>Vibrar al notificar</strong><span>Respuesta háptica en el teléfono</span></div>
       <input type="checkbox" id="cfgNotifVibrate" style="width:20px; height:20px;">
+    </div>
+
+    <div class="section-label">Token de acceso (automático)</div>
+    <div class="row" style="margin-bottom:10px;">
+      <input class="input" type="password" id="tok" style="flex:1;" placeholder="Token secreto" autocomplete="off">
+      <button class="btn btn-soft btn-sm" type="button" onclick="toggleTokenVis()">Ver</button>
     </div>
 
     <div class="row row-stretch" style="margin-top:12px;">
@@ -1664,6 +1721,119 @@ let lastAppsSig = '';
 let pcAppsList = [];
 let prevOnlineMap = {};
 let lastSeenLogLine = '';
+let savedPcs = [];
+try { savedPcs = JSON.parse(localStorage.getItem('emisor_saved_pcs') || '[]') || []; } catch (e) { savedPcs = []; }
+
+function applyTheme(theme) {
+  const dark = theme === 'dark';
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  const btn = document.getElementById('themeBtn');
+  if (btn) btn.textContent = dark ? '☀' : '🌙';
+  localStorage.setItem('emisor_theme', dark ? 'dark' : 'light');
+  if (window.AndroidTheme && typeof window.AndroidTheme.setDark === 'function') {
+    try { window.AndroidTheme.setDark(dark); } catch (e) {}
+  }
+}
+
+function toggleThemeMode() {
+  const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  applyTheme(cur);
+}
+
+applyTheme(localStorage.getItem('emisor_theme') || 'light');
+
+function savePcToStorage(devId, devName, ip) {
+  if (!devId) return;
+  const idx = savedPcs.findIndex(p => p.device_id === devId || (ip && p.local_ip === ip));
+  const entry = {
+    device_id: devId,
+    device_name: devName || (idx >= 0 ? savedPcs[idx].device_name : devId),
+    local_ip: ip || (idx >= 0 ? savedPcs[idx].local_ip : '')
+  };
+  if (idx >= 0) savedPcs[idx] = entry;
+  else savedPcs.push(entry);
+  localStorage.setItem('emisor_saved_pcs', JSON.stringify(savedPcs));
+  renderSavedPcsList();
+}
+
+function removeSavedPc(idx) {
+  savedPcs.splice(idx, 1);
+  localStorage.setItem('emisor_saved_pcs', JSON.stringify(savedPcs));
+  renderSavedPcsList();
+}
+
+function renderSavedPcsList() {
+  const box = document.getElementById('savedPcsList');
+  if (!box) return;
+  if (!savedPcs.length) {
+    box.innerHTML = '<div class="kv"><div class="kv-sub">Aún no hay PCs guardadas. Conéctate una vez o ingresa su IP LAN.</div></div>';
+    return;
+  }
+  box.innerHTML = savedPcs.map((p, i) => `
+    <div class="toggle-tile" style="margin-bottom:0; padding:8px 10px;">
+      <div class="toggle-info">
+        <strong>${esc(p.device_name || p.device_id)}</strong>
+        <span>${esc(p.local_ip || 'Sin IP LAN')}</span>
+      </div>
+      <div class="row" style="gap:5px;">
+        ${p.local_ip ? `<button class="btn btn-primary btn-sm" type="button" onclick="connectToSavedIp('${esc(p.local_ip)}')">Conectar</button>` : ''}
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="removeSavedPc(${i})">✕</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function connectToSavedIp(ip) {
+  if (!ip) return;
+  lanProbeIp = '';
+  const ok = await probeLanIp(ip, true);
+  if (ok) {
+    await pollLanOffline();
+    closeSettingsModal();
+  } else {
+    showToast('No responde en http://' + ip + ':8765');
+  }
+}
+
+async function connectManualLanIp() {
+  const ip = (document.getElementById('manualLanIp').value || '').trim();
+  if (!ip) { showToast('Escribe una IP LAN (ej: 192.168.1.50)'); return; }
+  await connectToSavedIp(ip);
+}
+
+async function scanLanSubnet() {
+  if (window.AndroidLan && typeof window.AndroidLan.scanSubnet === 'function') {
+    showToast('Escaneando red Wi-Fi local...');
+    try { window.AndroidLan.scanSubnet(); } catch (e) {}
+    return;
+  }
+  if (!savedPcs.length) { showToast('Ingresa la IP LAN manual o espera a detectar un equipo'); return; }
+  showToast('Verificando equipos guardados en LAN...');
+  for (const p of savedPcs) {
+    if (p.local_ip) await probeLanIp(p.local_ip, true);
+  }
+  await pollLanOffline();
+}
+
+window.onLanScanResult = async function(jsonStr) {
+  try {
+    const found = JSON.parse(jsonStr || '[]');
+    if (!found.length) { showToast('No se encontró hola.exe en esta red Wi-Fi'); return; }
+    found.forEach(f => savePcToStorage(f.device_id, f.device_name, f.ip));
+    await probeLanIp(found[0].ip, true);
+    await pollLanOffline();
+    showToast('Equipo detectado en LAN: ' + (found[0].device_name || found[0].ip));
+  } catch (e) {}
+};
+
+function downloadHolaExe() {
+  const t = tok.value.trim();
+  const url = lanBaseUrl
+    ? `${lanBaseUrl}/download/hola.exe?token=${encodeURIComponent(t)}`
+    : 'https://github.com/samuelsierra311-oss/emisor-control-remoto/releases/latest/download/hola.exe';
+  window.location.href = url;
+  showToast('Iniciando descarga de hola.exe...');
+}
 
 let appCfg = {
   notifOnline: true,
@@ -1681,6 +1851,7 @@ function openSettingsModal() {
   document.getElementById('cfgNotifAction').checked = !!appCfg.notifAction;
   document.getElementById('cfgNotifApp').checked = !!appCfg.notifApp;
   document.getElementById('cfgNotifVibrate').checked = !!appCfg.notifVibrate;
+  renderSavedPcsList();
   document.getElementById('settingsModal').style.display = 'flex';
 }
 
@@ -1736,39 +1907,73 @@ function connectEmitterWs() {
   } catch (e) {}
 }
 
-async function probeLanForDevice(d) {
-  const ip = d && d.sys_info && d.sys_info.network && d.sys_info.network.local_ip;
-  if (!ip || ip === '127.0.0.1') { lanBaseUrl = ''; return; }
-  if (lanProbeIp === ip && lanBaseUrl) return;
-  lanProbeIp = ip;
+async function probeLanIp(ip, verbose) {
+  if (!ip || ip === '127.0.0.1') return false;
   try {
     const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 850);
+    const tid = setTimeout(() => ctrl.abort(), 900);
     const r = await fetch(`http://${ip}:8765/api/ping`, { signal: ctrl.signal });
     clearTimeout(tid);
     if (r.ok) {
-      if (!lanBaseUrl) showToast('Modo LAN DIRECTA activado (' + ip + ')');
-      lanBaseUrl = `http://${ip}:8765`;
-      startLanFrameLoop();
-      return;
+      const info = await r.json().catch(() => ({}));
+      const newUrl = `http://${ip}:8765`;
+      if (lanBaseUrl !== newUrl || verbose) showToast('LAN DIRECTA activa (' + ip + ')');
+      lanBaseUrl = newUrl;
+      lanProbeIp = ip;
+      if (info.device_id) savePcToStorage(info.device_id, info.device_name, ip);
+      updateLiveAvailabilityHint();
+      return true;
     }
   } catch (e) {}
-  lanBaseUrl = '';
+  return false;
 }
 
-function startLanFrameLoop() {
-  if (lanLoopTimer) return;
-  lanLoopTimer = setInterval(async () => {
-    if (!lanBaseUrl || !localLiveActive) return;
+async function probeLanForDevice(d) {
+  const ip = d && d.sys_info && d.sys_info.network && d.sys_info.network.local_ip;
+  if (!ip || ip === '127.0.0.1') { lanBaseUrl = ''; updateLiveAvailabilityHint(); return; }
+  savePcToStorage(d.device_id, d.device_name, ip);
+  if (lanProbeIp === ip && lanBaseUrl) return;
+  lanProbeIp = ip;
+  const ok = await probeLanIp(ip, false);
+  if (!ok) { lanBaseUrl = ''; updateLiveAvailabilityHint(); }
+}
+
+function updateLiveAvailabilityHint() {
+  const el = document.getElementById('liveHintText');
+  if (!el) return;
+  el.textContent = lanBaseUrl
+    ? 'LAN DIRECTA lista (' + lanProbeIp + '). Pulsa "Ver pantalla en tiempo real" para transmisión instantánea.'
+    : 'Disponible solo en Red Local (LAN Directa) para transmisión instantánea sin retraso.';
+}
+
+async function pollLanOffline() {
+  const candidates = [];
+  if (lanProbeIp) candidates.push(lanProbeIp);
+  savedPcs.forEach(p => { if (p.local_ip && !candidates.includes(p.local_ip)) candidates.push(p.local_ip); });
+  const t = tok.value.trim();
+  for (const ip of candidates) {
     try {
-      const r = await fetch(lanBaseUrl + '/api/frame', { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
-      if (!r.ok) { lanBaseUrl = ''; return; }
-      const j = await r.json();
-      if (j.ok && j.live && j.frame_jpeg_b64) {
-        document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + j.frame_jpeg_b64;
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 1100);
+      const r = await fetch(`http://${ip}:8765/api/info`, {
+        headers: { 'Authorization': 'Bearer ' + t },
+        signal: ctrl.signal
+      });
+      clearTimeout(tid);
+      if (r.ok) {
+        const j = await r.json();
+        if (j.ok && j.device) {
+          lanBaseUrl = `http://${ip}:8765`;
+          lanProbeIp = ip;
+          devs = [j.device];
+          syncDeviceSelector();
+          draw();
+          return true;
+        }
       }
-    } catch (e) { lanBaseUrl = ''; }
-  }, 55);
+    } catch (e) {}
+  }
+  return false;
 }
 
 function sendFastCmd(c) {
@@ -1779,7 +1984,7 @@ function sendFastCmd(c) {
       method: 'POST',
       headers: h(),
       body: JSON.stringify(c)
-    }).catch(() => { lanBaseUrl = ''; });
+    }).catch(() => { lanBaseUrl = ''; updateLiveAvailabilityHint(); });
     return;
   }
   if (emitterWs && emitterWs.readyState === 1) {
@@ -1933,6 +2138,19 @@ async function cmd(c) {
     showToast('Selecciona un dispositivo primero');
     return false;
   }
+  if (lanBaseUrl) {
+    try {
+      const lr = await fetch(lanBaseUrl + '/api/command', {
+        method: 'POST',
+        headers: h(),
+        body: JSON.stringify(c)
+      });
+      if (lr.ok) return true;
+    } catch (e) {
+      lanBaseUrl = '';
+      updateLiveAvailabilityHint();
+    }
+  }
   try {
     const r = await fetch(`/api/devices/${encodeURIComponent(id)}/command`, {
       method: 'POST',
@@ -1949,12 +2167,20 @@ async function cmd(c) {
 }
 
 async function toggleLiveView() {
-  localLiveActive = !localLiveActive;
-  if (localLiveActive) {
-    connectEmitterWs();
-    await cmd({ type: 'set_stream_profile', profile: currentProfile });
+  if (!localLiveActive && !lanBaseUrl) {
+    showToast('Pantalla en vivo disponible solo en Red Local (LAN Directa)');
+    return;
   }
-  await cmd({ type: 'set_live_view', enabled: localLiveActive });
+  localLiveActive = !localLiveActive;
+  const img = document.getElementById('screenImg');
+  if (localLiveActive) {
+    await cmd({ type: 'set_stream_profile', profile: currentProfile });
+    await cmd({ type: 'set_live_view', enabled: true });
+    img.src = lanBaseUrl + '/api/mjpeg?token=' + encodeURIComponent(tok.value.trim()) + '&t=' + Date.now();
+  } else {
+    await cmd({ type: 'set_live_view', enabled: false });
+    img.removeAttribute('src');
+  }
   const btn = document.getElementById('liveBtn');
   if (localLiveActive) {
     btn.className = 'btn btn-danger';
@@ -2101,6 +2327,26 @@ function sendVol(action) {
   showToast('Volumen: ' + action);
 }
 
+function sendVolLevel(val) {
+  const lvl = parseInt(val, 10);
+  document.getElementById('volValLbl').textContent = lvl + '%';
+  sendFastCmd({ type: 'set_volume_level', level: lvl });
+}
+
+function quickCtrl(action) {
+  sendFastCmd({ type: 'quick_control', action });
+  showToast('Acción enviada');
+}
+
+function sendClipboard() {
+  const el = document.getElementById('clipInp');
+  const txt = (el.value || '').trim();
+  if (!txt) { showToast('Escribe un texto para copiar'); return; }
+  cmd({ type: 'quick_control', action: 'set_clipboard', text: txt });
+  el.value = '';
+  showToast('Copiado al portapapeles de la PC');
+}
+
 function sendBrightness(val) {
   document.getElementById('brightValLbl').textContent = val + '%';
   sendFastCmd({ type: 'set_brightness', level: parseInt(val, 10) });
@@ -2114,6 +2360,9 @@ function setMonitorPower(on) {
 function loadPcApps() {
   cmd({ type: 'list_apps' });
   showToast('Cargando programas de la PC...');
+  if (lanBaseUrl) {
+    setTimeout(pollLanOffline, 2200);
+  }
 }
 
 function launchPcApp(idx) {
@@ -2258,7 +2507,8 @@ function attachRelativeSurface(el, isStage) {
     accX += rawDx * sens;
     accY += rawDy * sens;
     const now = Date.now();
-    if (now - lastFlush >= 18) {
+    const minInterval = lanBaseUrl ? 8 : 18;
+    if (now - lastFlush >= minInterval) {
       lastFlush = now;
       flushMove();
     }
@@ -2505,7 +2755,8 @@ function sendFloatingText(mode) {
   const txt = document.getElementById('floatTextInp').value.trim();
   if (!txt) { showToast('Escribe un texto primero'); return; }
   const dur = Math.max(0, parseInt(document.getElementById('floatTextDur').value || '0', 10) || 0);
-  cmd({ type: 'show_text_widget', text: txt, mode: mode, duration_sec: dur });
+  const cnt = Math.max(1, Math.min(4, parseInt((document.getElementById('floatTextCount') || {}).value || '1', 10) || 1));
+  cmd({ type: 'show_text_widget', text: txt, mode: mode, duration_sec: dur, count: cnt });
   showToast(mode === 'dvd' ? 'Texto DVD enviado' : 'Texto flotante enviado');
 }
 
@@ -2537,7 +2788,29 @@ function encodeWavB64(floatSamples, sampleRate) {
   return btoa(bin);
 }
 
-let recCtx = null, recStream = null, recProc = null, recChunks = [], recRate = 16000, recordedWavB64 = '';
+let recCtx = null, recStream = null, recProc = null, recChunks = [], recRate = 44100, recordedWavB64 = '';
+async function getRawAudioStream() {
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+        sampleRate: 44100
+      }
+    });
+  } catch (e) {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  }
+}
+function createRawAudioCtx() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  try { return new AC({ sampleRate: 44100 }); } catch (e) { return new AC(); }
+}
+
 async function toggleAudioRecord() {
   const btn = document.getElementById('recAudioBtn');
   if (recProc) {
@@ -2561,10 +2834,10 @@ async function toggleAudioRecord() {
     return;
   }
   try {
-    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    recStream = await getRawAudioStream();
+    recCtx = createRawAudioCtx();
     if (recCtx.state === 'suspended') await recCtx.resume();
-    recRate = recCtx.sampleRate || 16000;
+    recRate = recCtx.sampleRate || 44100;
     const src = recCtx.createMediaStreamSource(recStream);
     recProc = recCtx.createScriptProcessor(4096, 1, 1);
     recChunks = [];
@@ -2605,29 +2878,32 @@ async function togglePhoneCamLive() {
     clearInterval(camTimer); camTimer = null;
     if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
     vid.style.display = 'none';
-    btn.textContent = 'Cámara en vivo: OFF';
+    btn.textContent = 'Cámara en vivo (LAN): OFF';
     btn.className = 'btn btn-amber btn-sm';
     cmd({ type: 'hide_media' });
     return;
   }
+  if (!lanBaseUrl) {
+    showToast('Cámara en vivo disponible solo en Red Local (LAN Directa)');
+    return;
+  }
   try {
-    connectEmitterWs();
     camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: camFacing, width: { ideal: 640 }, height: { ideal: 480 } } });
     vid.srcObject = camStream;
     vid.style.display = 'block';
-    btn.textContent = 'Cámara en vivo: ON';
+    btn.textContent = 'Cámara en vivo (LAN): ON';
     btn.className = 'btn btn-danger btn-sm';
     const cv = document.createElement('canvas');
     cv.width = 480; cv.height = 360;
     const ctx = cv.getContext('2d');
     camTimer = setInterval(() => {
-      if (!vid.videoWidth) return;
+      if (!vid.videoWidth || !lanBaseUrl) return;
       const h = Math.round(480 * (vid.videoHeight / vid.videoWidth));
       cv.width = 480; cv.height = h;
       ctx.drawImage(vid, 0, 0, 480, h);
-      const b64 = cv.toDataURL('image/jpeg', 0.7).split(',')[1];
+      const b64 = cv.toDataURL('image/jpeg', 0.72).split(',')[1];
       sendFastCmd({ type: 'phone_cam_frame', frame_b64: b64 });
-    }, 150);
+    }, 90);
   } catch (e) {
     showToast('Permiso de cámara requerido');
   }
@@ -2648,10 +2924,10 @@ async function togglePhoneAudioLive() {
   }
   try {
     connectEmitterWs();
-    liveMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    liveMicCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    liveMicStream = await getRawAudioStream();
+    liveMicCtx = createRawAudioCtx();
     if (liveMicCtx.state === 'suspended') await liveMicCtx.resume();
-    const rate = liveMicCtx.sampleRate || 16000;
+    const rate = liveMicCtx.sampleRate || 44100;
     const src = liveMicCtx.createMediaStreamSource(liveMicStream);
     liveMicProc = liveMicCtx.createScriptProcessor(4096, 1, 1);
     liveMicBuf = [];
@@ -2666,7 +2942,7 @@ async function togglePhoneAudioLive() {
       let p = 0; chunks.forEach(c => { merged.set(c, p); p += c.length; });
       const b64 = encodeWavB64(merged, rate);
       sendFastCmd({ type: 'play_audio', filename: 'live.wav', data_b64: b64 });
-    }, 1100);
+    }, 1000);
     btn.textContent = 'Audio en vivo: ON';
     btn.className = 'btn btn-danger btn-sm';
   } catch (e) {
@@ -2830,12 +3106,45 @@ function draw() {
   }
 }
 
+function syncDeviceSelector() {
+  const sel = document.getElementById('devSel');
+  const newSig = devs.map(d => `${d.device_id}|${d.device_name}|${d.online ? 1 : 0}`).join(';;');
+  if (newSig !== lastDevSig && document.activeElement !== sel) {
+    lastDevSig = newSig;
+    const cur = sel.value;
+    sel.innerHTML = '';
+    if (!devs.length) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = 'Sin dispositivos';
+      sel.appendChild(o);
+    } else {
+      devs.forEach(d => {
+        const o = document.createElement('option');
+        o.value = d.device_id;
+        o.textContent = `${d.device_name} [${d.online ? 'ON' : 'OFF'}]`;
+        sel.appendChild(o);
+      });
+      if (cur && devs.some(d => d.device_id === cur)) sel.value = cur;
+    }
+  }
+}
+
 async function poll() {
   const t = tok.value.trim();
   const badge = document.getElementById('stateBadge');
   if (!t) {
     badge.className = 'status-pill auth-err';
-    badge.innerHTML = '<span class="dot"></span><span>Ingresa el Token</span>';
+    badge.innerHTML = '<span class="dot"></span><span>Configura Token en ⚙</span>';
+    return;
+  }
+  const isOfflineLocal = (location.protocol === 'file:' || location.hostname === '127.0.0.1' && !location.port);
+  if (isOfflineLocal) {
+    const okLan = await pollLanOffline();
+    if (!okLan) {
+      badge.className = 'status-pill offline';
+      badge.innerHTML = '<span class="dot"></span><span>Sin internet · Buscando LAN...</span>';
+    }
     return;
   }
   try {
@@ -2864,27 +3173,7 @@ async function poll() {
       keysLoaded = true;
     }
 
-    const sel = document.getElementById('devSel');
-    const newSig = devs.map(d => `${d.device_id}|${d.device_name}|${d.online ? 1 : 0}`).join(';;');
-    if (newSig !== lastDevSig && document.activeElement !== sel) {
-      lastDevSig = newSig;
-      const cur = sel.value;
-      sel.innerHTML = '';
-      if (!devs.length) {
-        const o = document.createElement('option');
-        o.value = '';
-        o.textContent = 'Sin dispositivos';
-        sel.appendChild(o);
-      } else {
-        devs.forEach(d => {
-          const o = document.createElement('option');
-          o.value = d.device_id;
-          o.textContent = `${d.device_name} [${d.online ? 'ON' : 'OFF'}]`;
-          sel.appendChild(o);
-        });
-        if (cur && devs.some(d => d.device_id === cur)) sel.value = cur;
-      }
-    }
+    syncDeviceSelector();
     draw();
     devs.forEach(d => {
       const prev = prevOnlineMap[d.device_id];
@@ -2909,7 +3198,13 @@ async function poll() {
         lastSeenLogLine = lastLine;
       }
     }
-  } catch (e) {}
+  } catch (e) {
+    const okLan = await pollLanOffline();
+    if (!okLan) {
+      badge.className = 'status-pill offline';
+      badge.innerHTML = '<span class="dot"></span><span>Sin conexión · Reintentando...</span>';
+    }
+  }
 }
 
 const stage = document.getElementById('screenStage');
