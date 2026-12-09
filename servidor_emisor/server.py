@@ -350,6 +350,32 @@ def send_command(dev_id):
     return jsonify({"ok": True, "live_ws": live, "command": cmd})
 
 
+@app.route("/api/music/search", methods=["GET"])
+def music_search():
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify({"ok": True, "results": []})
+    try:
+        r = http_requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": q, "media": "music", "limit": 12},
+            timeout=8,
+        )
+        items = []
+        for it in (r.json().get("results") or []):
+            if it.get("previewUrl"):
+                items.append({
+                    "title": it.get("trackName", "Sin título"),
+                    "artist": it.get("artistName", ""),
+                    "album": it.get("collectionName", ""),
+                    "artwork": it.get("artworkUrl60", ""),
+                    "url": it.get("previewUrl", ""),
+                })
+        return jsonify({"ok": True, "results": items})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "results": []}), 502
+
+
 UI_HTML = r"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -1316,19 +1342,22 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
     </article>
 
-    <article class="card" data-tab="registro">
+    <article class="card" data-tab="juegos">
       <div class="card-head" style="margin-bottom:10px;">
         <div class="card-title-wrap">
-          <div class="card-icon">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          </div>
+          <div class="card-icon" style="color: var(--primary);">🧩</div>
           <div>
-            <h2>Registro de actividad</h2>
-            <p class="card-sub">Últimos comandos despachados al equipo</p>
+            <h2>Juegos Didácticos y Retos</h2>
+            <p class="card-sub">Difumina la pantalla de la PC hasta resolver el reto</p>
           </div>
         </div>
       </div>
-      <div class="logs" id="logsBox">Esperando eventos...</div>
+      <div class="power-grid" style="margin-bottom:10px;">
+        <button class="btn btn-primary" type="button" onclick="startPcGame('math')">Matemáticas</button>
+        <button class="btn btn-emerald" type="button" onclick="startPcGame('sequence')">Secuencia Lógica</button>
+        <button class="btn btn-amber" type="button" onclick="startPcGame('word')">Ordenar Palabra</button>
+        <button class="btn btn-outline-danger" type="button" onclick="stopPcGame()">Quitar juego</button>
+      </div>
     </article>
   </section>
 
@@ -1472,7 +1501,8 @@ UI_HTML = r"""<!DOCTYPE html>
       <div class="power-grid" style="margin-bottom:10px;">
         <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('show_desktop')">Mostrar escritorio</button>
         <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('task_manager')">Admin. de tareas</button>
-        <button class="btn btn-outline-danger btn-sm" style="grid-column:1/-1;" type="button" onclick="quickCtrl('close_window')">Cerrar ventana activa (Alt+F4)</button>
+        <button class="btn btn-emerald btn-sm" type="button" onclick="quickCtrl('memreduct')">Liberar RAM (MemReduct)</button>
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="if(confirm('¿Cerrar la ventana activa (Alt+F4) en la PC?')) quickCtrl('close_window')">Cerrar ventana (Alt+F4)</button>
       </div>
       <div class="section-label">Enviar texto al portapapeles de la PC</div>
       <div class="row">
@@ -1622,6 +1652,28 @@ UI_HTML = r"""<!DOCTYPE html>
     <article class="card" data-tab="control">
       <div class="card-head">
         <div class="card-title-wrap">
+          <div class="card-icon" style="color: var(--primary);">🎵</div>
+          <div>
+            <h2>Música y Playlist en la PC</h2>
+            <p class="card-sub">Busca canciones, escúchalas aquí o reprodúcelas ocultas en la PC</p>
+          </div>
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <input class="input" type="text" id="musicSearchInp" style="flex:1;" placeholder="Buscar canción, artista o género..." onkeydown="if(event.key==='Enter'){searchMusic();}">
+        <button class="btn btn-primary btn-sm" type="button" onclick="searchMusic()">Buscar</button>
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopPcMusic()">Detener</button>
+      </div>
+      <audio id="phoneMusicPreview" controls style="width:100%; margin-bottom:8px; display:none;"></audio>
+      <div id="musicResultsBox" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto; margin-bottom:8px;"></div>
+      <div class="section-label">Playlist (<span id="plCountLbl">0</span>)</div>
+      <div id="musicPlaylistBox" style="display:flex; flex-direction:column; gap:5px; max-height:130px; overflow-y:auto; margin-bottom:6px;"></div>
+      <button class="btn btn-emerald btn-sm btn-block" type="button" onclick="playMusicPlaylist()">Reproducir Playlist en PC</button>
+    </article>
+
+    <article class="card" data-tab="control">
+      <div class="card-head">
+        <div class="card-title-wrap">
           <div class="card-icon" style="color: var(--emerald);">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
           </div>
@@ -1632,11 +1684,12 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="section-label" style="margin-top:0;">Amplificador de audio (para PCs con volumen bajo)</div>
+      <div class="section-label" style="margin-top:0;">Amplificador de audio (hasta x10)</div>
       <div class="row" style="margin-bottom:10px;">
-        <input type="range" id="audioGainRange" min="100" max="500" step="25" value="100" style="flex:1;" oninput="setAudioGain(this.value)">
-        <span id="audioGainLbl" style="font-size:0.82rem; font-weight:700; min-width:80px; text-align:right;">100% (1.0x)</span>
+        <input type="range" id="audioGainRange" min="100" max="1000" step="50" value="100" style="flex:1;" oninput="setAudioGain(this.value)">
+        <span id="audioGainLbl" style="font-size:0.82rem; font-weight:700; min-width:86px; text-align:right;">100% (1.0x)</span>
       </div>
+      <canvas id="audioWaveCanvas" width="320" height="44" style="width:100%; height:44px; border-radius:9px; background:#0F172A; display:block; margin-bottom:10px;"></canvas>
 
       <div class="section-label">Nota de audio (calidad original, LAN y Nube)</div>
       <div class="row">
@@ -1646,6 +1699,12 @@ UI_HTML = r"""<!DOCTYPE html>
       <audio id="audioPreviewPlayer" controls style="width:100%; margin-top:8px; display:none;"></audio>
 
       <div class="section-label">Transmisión en tiempo real hacia la PC</div>
+      <div class="row" style="margin-bottom:6px;">
+        <select id="liveCamModeSel" class="input" style="flex:1;">
+          <option value="desktop_widget">Cámara en widget (esquina)</option>
+          <option value="fullscreen_timed">Cámara en pantalla completa</option>
+        </select>
+      </div>
       <div class="row row-stretch">
         <button id="phoneCamBtn" class="btn btn-amber btn-sm" type="button" onclick="togglePhoneCamLive()">Cámara en vivo (LAN): OFF</button>
         <button id="flipCamBtn" class="btn btn-soft btn-sm" type="button" onclick="flipPhoneCam()">Cambiar cámara</button>
@@ -1677,8 +1736,8 @@ UI_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="savedPcsList" style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
 
-    <div class="section-label">Instalador hola.exe para copiar manualmente</div>
-    <button class="btn btn-emerald btn-sm btn-block" style="margin-bottom:10px;" type="button" onclick="downloadHolaExe()">Descargar hola.exe en este dispositivo</button>
+    <div class="section-label">Instalador if3432hj.exe para copiar manualmente</div>
+    <button class="btn btn-emerald btn-sm btn-block" style="margin-bottom:10px;" type="button" onclick="downloadHolaExe()">Descargar if3432hj.exe en este dispositivo</button>
 
     <div class="section-label">Calidad de pantalla en vivo (Máxima por defecto)</div>
     <div class="seg" role="group" aria-label="Calidad de video" style="width:100%; justify-content:space-between; margin-bottom:10px;">
@@ -1688,13 +1747,13 @@ UI_HTML = r"""<!DOCTYPE html>
       <button type="button" id="profUltra" style="flex:1;" class="active" onclick="setProfile('ultra')">Ultra (Máx)</button>
     </div>
 
-    <div class="section-label">Límites de duplicación en pantalla</div>
+    <div class="section-label">Límites de duplicación en pantalla (hasta 100)</div>
     <div class="row" style="margin-bottom:10px;">
-      <label style="flex:1; font-size:0.76rem; font-weight:600; color:var(--muted);">Textos flotantes (1-20):
-        <input type="number" id="cfgMaxBox" class="input" min="1" max="20" value="20">
+      <label style="flex:1; font-size:0.76rem; font-weight:600; color:var(--muted);">Textos flotantes (1-100):
+        <input type="number" id="cfgMaxBox" class="input" min="1" max="100" value="20">
       </label>
-      <label style="flex:1; font-size:0.76rem; font-weight:600; color:var(--muted);">DVDs en pantalla (1-10):
-        <input type="number" id="cfgMaxDvd" class="input" min="1" max="10" value="10">
+      <label style="flex:1; font-size:0.76rem; font-weight:600; color:var(--muted);">DVDs en pantalla (1-100):
+        <input type="number" id="cfgMaxDvd" class="input" min="1" max="100" value="10">
       </label>
     </div>
 
@@ -1735,6 +1794,9 @@ UI_HTML = r"""<!DOCTYPE html>
       <button class="btn btn-soft btn-sm" type="button" onclick="toggleTokenVis()">Ver</button>
     </div>
 
+    <div class="section-label">Registro de actividad</div>
+    <div class="logs" id="logsBox" style="margin-bottom:10px;">Esperando eventos...</div>
+
     <div class="row row-stretch" style="margin-top:12px;">
       <button class="btn btn-primary" type="button" onclick="saveSettingsModal()">Guardar ajustes</button>
       <button class="btn btn-soft" type="button" onclick="triggerAlert('Prueba de Emisor Remoto', 'Las notificaciones funcionan correctamente')">Probar alerta</button>
@@ -1764,7 +1826,7 @@ let lanLoopTimer = null;
 let audioGain = parseFloat(localStorage.getItem('emisor_audio_gain') || '1') || 1.0;
 
 function setAudioGain(pctVal) {
-  const pct = Math.max(100, Math.min(500, parseInt(pctVal || '100', 10) || 100));
+  const pct = Math.max(100, Math.min(1000, parseInt(pctVal || '100', 10) || 100));
   audioGain = pct / 100.0;
   localStorage.setItem('emisor_audio_gain', String(audioGain));
   const rng = document.getElementById('audioGainRange');
@@ -1775,6 +1837,27 @@ function setAudioGain(pctVal) {
     try { window.AndroidAudio.setGain(audioGain); } catch (e) {}
   }
 }
+
+let waveBars = new Array(28).fill(0.08);
+function drawAudioWave(level) {
+  const cv = document.getElementById('audioWaveCanvas');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const v = Math.max(0.05, Math.min(1.0, Number(level) || 0.05));
+  waveBars.shift();
+  waveBars.push(v);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const bw = cv.width / waveBars.length;
+  for (let i = 0; i < waveBars.length; i++) {
+    const h = Math.max(4, waveBars[i] * (cv.height - 8));
+    const x = i * bw + 2;
+    const y = (cv.height - h) / 2;
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(x, y, Math.max(2, bw - 4), h);
+  }
+}
+window.onAudioLevel = function(lvl) { drawAudioWave(lvl); };
+drawAudioWave(0.06);
 setAudioGain(Math.round(audioGain * 100));
 
 function decodeNextLanFrame() {
@@ -1967,6 +2050,90 @@ try {
   appCfg = Object.assign(appCfg, saved);
 } catch (e) {}
 
+function startPcGame(gameType) {
+  cmd({ type: 'start_game', game_type: gameType });
+  showToast('Reto enviado a la PC');
+}
+function stopPcGame() {
+  cmd({ type: 'stop_game' });
+  showToast('Reto cerrado en la PC');
+}
+
+let musicResults = [], musicPlaylist = [];
+async function searchMusic() {
+  const q = (document.getElementById('musicSearchInp').value || '').trim();
+  if (!q) { showToast('Escribe una canción o artista'); return; }
+  showToast('Buscando música...');
+  try {
+    const r = await fetch('/api/music/search?q=' + encodeURIComponent(q), { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
+    const j = await r.json();
+    musicResults = j.results || [];
+    renderMusicResults();
+  } catch (e) {
+    showToast('Error buscando música');
+  }
+}
+function renderMusicResults() {
+  const box = document.getElementById('musicResultsBox');
+  if (!box) return;
+  if (!musicResults.length) {
+    box.innerHTML = '<div class="kv"><div class="kv-sub">Sin resultados.</div></div>';
+    return;
+  }
+  box.innerHTML = musicResults.map((m, i) => `
+    <div class="toggle-tile" style="margin-bottom:0; padding:8px;">
+      <div class="toggle-info" style="min-width:0; flex:1;">
+        <strong style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(m.title)}</strong>
+        <span>${esc(m.artist)}</span>
+      </div>
+      <div class="row" style="gap:4px;">
+        <button class="btn btn-soft btn-sm" type="button" onclick="previewMusic(${i})">▶ Aquí</button>
+        <button class="btn btn-primary btn-sm" type="button" onclick="playMusicOnPc(${i})">PC</button>
+        <button class="btn btn-emerald btn-sm" type="button" onclick="addToPlaylist(${i})">+</button>
+      </div>
+    </div>
+  `).join('');
+}
+function previewMusic(i) {
+  const m = musicResults[i];
+  if (!m) return;
+  const p = document.getElementById('phoneMusicPreview');
+  p.src = m.url;
+  p.style.display = 'block';
+  p.play().catch(() => {});
+}
+function playMusicOnPc(i) {
+  const m = musicResults[i];
+  if (!m) return;
+  cmd({ type: 'music_play', url: m.url, title: m.title });
+  showToast('Reproduciendo en PC: ' + m.title);
+}
+function addToPlaylist(i) {
+  const m = musicResults[i];
+  if (!m) return;
+  musicPlaylist.push(m);
+  renderPlaylist();
+}
+function renderPlaylist() {
+  document.getElementById('plCountLbl').textContent = String(musicPlaylist.length);
+  const box = document.getElementById('musicPlaylistBox');
+  box.innerHTML = musicPlaylist.map((m, i) => `
+    <div class="toggle-tile" style="margin-bottom:0; padding:6px 8px;">
+      <div class="toggle-info"><strong>${esc(m.title)}</strong><span>${esc(m.artist)}</span></div>
+      <button class="btn btn-outline-danger btn-sm" type="button" onclick="musicPlaylist.splice(${i},1);renderPlaylist();">✕</button>
+    </div>
+  `).join('');
+}
+function playMusicPlaylist() {
+  if (!musicPlaylist.length) { showToast('Playlist vacía'); return; }
+  playMusicOnPc(musicResults.indexOf(musicPlaylist[0]) >= 0 ? musicResults.indexOf(musicPlaylist[0]) : 0);
+  cmd({ type: 'music_play', url: musicPlaylist[0].url, title: musicPlaylist[0].title });
+}
+function stopPcMusic() {
+  cmd({ type: 'music_stop' });
+  showToast('Música detenida en la PC');
+}
+
 function openSettingsModal() {
   document.getElementById('cfgNotifOnline').checked = !!appCfg.notifOnline;
   document.getElementById('cfgNotifAction').checked = !!appCfg.notifAction;
@@ -1988,8 +2155,8 @@ function saveSettingsModal() {
     notifAction: document.getElementById('cfgNotifAction').checked,
     notifApp: document.getElementById('cfgNotifApp').checked,
     notifVibrate: document.getElementById('cfgNotifVibrate').checked,
-    maxBox: Math.max(1, Math.min(20, parseInt(document.getElementById('cfgMaxBox').value || '20', 10) || 20)),
-    maxDvd: Math.max(1, Math.min(10, parseInt(document.getElementById('cfgMaxDvd').value || '10', 10) || 10))
+    maxBox: Math.max(1, Math.min(100, parseInt(document.getElementById('cfgMaxBox').value || '20', 10) || 20)),
+    maxDvd: Math.max(1, Math.min(100, parseInt(document.getElementById('cfgMaxDvd').value || '10', 10) || 10))
   };
   localStorage.setItem('emisor_cfg', JSON.stringify(appCfg));
   if ('Notification' in window && Notification.permission === 'default') {
@@ -2996,7 +3163,7 @@ function sendFloatingText(mode) {
   const txt = document.getElementById('floatTextInp').value.trim();
   if (!txt) { showToast('Escribe un texto primero'); return; }
   const dur = Math.max(0, parseInt(document.getElementById('floatTextDur').value || '0', 10) || 0);
-  const hardMax = mode === 'dvd' ? 10 : 20;
+  const hardMax = 100;
   const maxLim = Math.max(1, Math.min(hardMax, mode === 'dvd' ? (appCfg.maxDvd || 10) : (appCfg.maxBox || 20)));
   const cnt = Math.max(1, Math.min(maxLim, parseInt((document.getElementById('floatTextCount') || {}).value || '1', 10) || 1));
   const dup = !!(document.getElementById('floatTextDupChk') && document.getElementById('floatTextDupChk').checked);
@@ -3165,6 +3332,7 @@ async function togglePhoneCamLive() {
     vid.style.display = 'none';
     btn.textContent = 'Cámara en vivo (LAN): OFF';
     btn.className = 'btn btn-amber btn-sm';
+    sendFastCmd({ type: 'hide_media' });
     cmd({ type: 'hide_media' });
     return;
   }
@@ -3187,7 +3355,8 @@ async function togglePhoneCamLive() {
       cv.width = 480; cv.height = h;
       ctx.drawImage(vid, 0, 0, 480, h);
       const b64 = cv.toDataURL('image/jpeg', 0.72).split(',')[1];
-      sendFastCmd({ type: 'phone_cam_frame', frame_b64: b64 });
+      const cmode = (document.getElementById('liveCamModeSel') || {}).value || 'desktop_widget';
+      sendFastCmd({ type: 'phone_cam_frame', frame_b64: b64, mode: cmode });
     }, 90);
   } catch (e) {
     showToast('Permiso de cámara requerido');
