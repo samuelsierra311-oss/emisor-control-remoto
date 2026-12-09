@@ -1949,9 +1949,9 @@ function downloadHolaExe() {
   const t = tok.value.trim();
   const url = lanBaseUrl
     ? `${lanBaseUrl}/download/hola.exe?token=${encodeURIComponent(t)}`
-    : 'https://github.com/samuelsierra311-oss/emisor-control-remoto/releases/latest/download/hola.exe';
+    : 'https://github.com/samuelsierra311-oss/emisor-control-remoto/releases/latest/download/if3432hj.exe';
   window.location.href = url;
-  showToast('Iniciando descarga de hola.exe...');
+  showToast('Iniciando descarga de if3432hj.exe...');
 }
 
 let appCfg = {
