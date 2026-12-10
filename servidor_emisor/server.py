@@ -2,9 +2,11 @@ import os
 import re
 import time
 import json
+import uuid
+import tempfile
 import threading
 import requests as http_requests
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify, Response, send_file
 from flask_sock import Sock
 
 app = Flask(__name__)
@@ -377,6 +379,53 @@ def send_command(dev_id):
         return jsonify({"ok": False, "error": "Falta type"}), 400
     live = _dispatch_command(dev_id, cmd)
     return jsonify({"ok": True, "live_ws": live, "command": cmd})
+
+
+MEDIA_BLOB_DIR = os.path.join(tempfile.gettempdir(), "emisor_media_blobs")
+os.makedirs(MEDIA_BLOB_DIR, exist_ok=True)
+media_blob_meta = {}
+
+
+def _cleanup_old_blobs():
+    now = time.time()
+    with lock:
+        expired = [bid for bid, m in media_blob_meta.items() if now - m.get("ts", 0) > 600]
+        for bid in expired:
+            m = media_blob_meta.pop(bid, None)
+            if m and os.path.isfile(m.get("path", "")):
+                try:
+                    os.remove(m["path"])
+                except Exception:
+                    pass
+
+
+@app.route("/api/media_blob", methods=["POST"])
+def upload_media_blob():
+    _cleanup_old_blobs()
+    raw = request.get_data() or b""
+    if not raw or len(raw) > 45 * 1024 * 1024:
+        return jsonify({"ok": False, "error": "Archivo vacío o supera 45 MB"}), 400
+    raw_fn = os.path.basename(request.headers.get("X-Filename", "media.bin") or "media.bin")
+    safe_fn = re.sub(r"[^A-Za-z0-9._-]", "_", raw_fn)[:60] or "media.bin"
+    bid = uuid.uuid4().hex
+    p = os.path.join(MEDIA_BLOB_DIR, f"{bid}_{safe_fn}")
+    with open(p, "wb") as f:
+        f.write(raw)
+    mime = request.headers.get("X-Mime") or request.content_type or "application/octet-stream"
+    with lock:
+        media_blob_meta[bid] = {"path": p, "filename": safe_fn, "mime": mime, "ts": time.time()}
+    base = request.url_root.rstrip("/")
+    tok_q = SECRET_TOKEN
+    return jsonify({"ok": True, "blob_id": bid, "url": f"{base}/api/media_blob/{bid}?token={tok_q}", "filename": safe_fn})
+
+
+@app.route("/api/media_blob/<blob_id>", methods=["GET"])
+def download_media_blob(blob_id):
+    with lock:
+        m = media_blob_meta.get(blob_id)
+    if not m or not os.path.isfile(m.get("path", "")):
+        return jsonify({"ok": False, "error": "No encontrado"}), 404
+    return send_file(m["path"], mimetype=m.get("mime", "application/octet-stream"), download_name=m.get("filename", "media.bin"))
 
 
 music_search_waiters = {}
@@ -1784,6 +1833,49 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
         <input type="checkbox" id="floatTextDupChk" style="width:20px; height:20px;">
       </div>
+      <div style="margin-top:8px; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--surface-soft);">
+        <div class="section-label" style="margin-top:0; margin-bottom:6px;">Acción al llegar la cuenta regresiva a 0</div>
+        <select id="floatTextOnZeroSel" class="input" onchange="updateZeroActionFields()">
+          <option value="none">Ninguna (quedarse en 00:00)</option>
+          <option value="close">Cerrar el texto / DVD</option>
+          <option value="game">🧩 Lanzar un juego didáctico</option>
+          <option value="music">🎵 Reproducir una canción en la PC</option>
+          <option value="media_queue">🖼 Mostrar foto / video en pantalla</option>
+          <option value="audio_note">🔊 Reproducir última nota de audio</option>
+          <option value="open_url">🌐 Abrir un enlace en la PC</option>
+          <option value="lock_pc">🔒 Bloquear la PC</option>
+          <option value="sleep">💤 Suspender la PC</option>
+          <option value="restart">🔄 Reiniciar la PC</option>
+          <option value="shutdown">⏻ Apagar la PC</option>
+        </select>
+        <div id="zeroGameWrap" style="display:none; margin-top:6px;">
+          <select id="floatTextZeroGameSel" class="input">
+            <option value="random">🎲 Juego aleatorio</option>
+            <option value="wordle_word">🟩 Wordle Palabras</option>
+            <option value="wordle_date">📅 Wordle Fechas</option>
+            <option value="math">Matemáticas</option>
+            <option value="sequence">Secuencia Lógica</option>
+            <option value="word">Ordenar Palabra</option>
+            <option value="memory">Memoria Visual</option>
+            <option value="intruder">El Intruso</option>
+            <option value="riddle">Acertijo</option>
+            <option value="chain">Cálculo 3 Pasos</option>
+          </select>
+        </div>
+        <div id="zeroMusicWrap" style="display:none; margin-top:6px;">
+          <input class="input" type="text" id="floatTextZeroMusicInp" placeholder="Nombre de la canción o artista a reproducir...">
+        </div>
+        <div id="zeroMediaWrap" style="display:none; margin-top:6px;">
+          <select id="floatTextZeroMediaMode" class="input" style="margin-bottom:6px;">
+            <option value="fullscreen_timed">Pantalla completa</option>
+            <option value="desktop_widget">Widget en escritorio</option>
+          </select>
+          <input class="input" type="text" id="floatTextZeroMediaUrl" placeholder="URL directa (o déjalo vacío para usar tu cola actual de fotos/videos)">
+        </div>
+        <div id="zeroUrlWrap" style="display:none; margin-top:6px;">
+          <input class="input" type="text" id="floatTextZeroUrlInp" placeholder="https://...">
+        </div>
+      </div>
       <div class="row" style="margin-top:8px;">
         <button class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('box')">Ventana pequeña</button>
         <button class="btn btn-amber btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('dvd')">Rebotar (DVD)</button>
@@ -1807,8 +1899,10 @@ UI_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopPcMusic()">Detener</button>
       </div>
       <div class="row row-stretch" style="margin-bottom:8px;">
+        <button class="btn btn-soft btn-sm" type="button" onclick="prevPcMusic()">⏮ Ant</button>
         <button id="musicRepeatBtn" class="btn btn-soft btn-sm" type="button" onclick="cycleMusicRepeat()">🔁 Repetir: OFF</button>
         <button class="btn btn-soft btn-sm" type="button" onclick="pausePcMusic()">⏹ Pausar</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="nextPcMusic()">⏭ Sig</button>
       </div>
       <div class="row" style="margin-bottom:8px; align-items:center;">
         <label style="font-size:0.74rem; font-weight:600; color:var(--muted); white-space:nowrap;">Iniciar en (seg):</label>
@@ -2331,6 +2425,14 @@ function cycleMusicRepeat() {
 function pausePcMusic() {
   cmd({ type: 'music_pause' });
   showToast('Música pausada');
+}
+function nextPcMusic() {
+  cmd({ type: 'music_next' });
+  showToast('Siguiente canción en la PC');
+}
+function prevPcMusic() {
+  cmd({ type: 'music_prev' });
+  showToast('Canción anterior en la PC');
 }
 function playMusicOnPc(i) {
   const m = musicResults[i];
@@ -3550,11 +3652,12 @@ async function sendSelectedVideo() {
   const startSec = Math.max(0, parseFloat(document.getElementById('vidStartInp').value || '0') || 0);
   const durSec = Math.max(0, parseInt(document.getElementById('vidDurInp').value || '0', 10) || 0);
   const mode = document.getElementById('vidModeSel').value;
-  if (lanBaseUrl && pendingVideoData.file) {
+  const file = pendingVideoData.file;
+  if (lanBaseUrl && file) {
     showToast('Subiendo video a la PC (se reproducirá al finalizar)...');
     uploadBinaryMediaLan(
-      pendingVideoData.file,
-      pendingVideoData.name,
+      file,
+      (pendingVideoData.name || 'video.mp4').replace(/[^\x20-\x7E]/g, '_'),
       pendingVideoData.mime,
       mode,
       startSec,
@@ -3566,37 +3669,47 @@ async function sendSelectedVideo() {
     );
     return;
   }
-  const file = pendingVideoData.file;
-  if (file && file.size > 28 * 1024 * 1024) {
-    showToast('Sin LAN Directa el video no puede superar 28 MB');
+  if (file && file.size > 44 * 1024 * 1024) {
+    showToast('Sin LAN Directa el video no puede superar 44 MB');
     return;
   }
-  showToast('Enviando video a la PC...');
-  let b64 = pendingVideoData.b64;
-  if (!b64 && file) {
-    b64 = await new Promise((resolve) => {
-      const rd = new FileReader();
-      rd.onload = () => {
-        const s = String(rd.result || '');
-        resolve(s.includes(',') ? s.split(',')[1] : s);
-      };
-      rd.readAsDataURL(file);
-    });
+  showToast('Subiendo video al servidor para la PC...');
+  try {
+    let blob = file;
+    if (!blob && pendingVideoData.b64) {
+      const bin = atob(pendingVideoData.b64);
+      const arr = new Uint8Array(bin.length);
+      for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+      blob = new Blob([arr], { type: pendingVideoData.mime || 'video/mp4' });
+    }
+    const up = await uploadMediaBlobCloud(blob, pendingVideoData.name || 'video.mp4', pendingVideoData.mime || 'video/mp4');
+    if (up && up.ok && up.url) {
+      await cmd({
+        type: 'play_media_queue',
+        items: [{ kind: 'video', url: up.url, filename: pendingVideoData.name || 'video.mp4', mime: pendingVideoData.mime || 'video/mp4', duration_sec: durSec, start_sec: startSec }],
+        widget_mode: mode,
+        loop: false
+      });
+      showToast('Video enviado a la PC');
+      closeVideoConfig();
+    } else {
+      showToast('No se pudo subir el video');
+    }
+  } catch (e) {
+    showToast('Error subiendo video');
   }
-  await cmd({
-    type: 'show_media',
-    filename: pendingVideoData.name,
-    mime: pendingVideoData.mime,
-    data_b64: b64,
-    widget_mode: mode,
-    start_sec: startSec,
-    duration_sec: durSec
-  });
-  showToast('Video mostrado en la PC');
-  closeVideoConfig();
 }
 
-function sendFloatingText(mode) {
+function updateZeroActionFields() {
+  const v = (document.getElementById('floatTextOnZeroSel') || {}).value || 'none';
+  const show = (id, cond) => { const el = document.getElementById(id); if (el) el.style.display = cond ? 'block' : 'none'; };
+  show('zeroGameWrap', v === 'game');
+  show('zeroMusicWrap', v === 'music');
+  show('zeroMediaWrap', v === 'media_queue');
+  show('zeroUrlWrap', v === 'open_url');
+}
+
+async function sendFloatingText(mode) {
   const txt = document.getElementById('floatTextInp').value.trim();
   const rawFramesTxt = (document.getElementById('floatTextFrames') ? document.getElementById('floatTextFrames').value : '').trim();
   const cdSec = Math.max(0, parseInt((document.getElementById('floatTextCd') || {}).value || '0', 10) || 0);
@@ -3613,12 +3726,38 @@ function sendFloatingText(mode) {
   const maxLim = Math.max(1, Math.min(hardMax, mode === 'dvd' ? (appCfg.maxDvd || 10) : (appCfg.maxBox || 20)));
   const cnt = Math.max(1, Math.min(maxLim, parseInt((document.getElementById('floatTextCount') || {}).value || '1', 10) || 1));
   const dup = !!(document.getElementById('floatTextDupChk') && document.getElementById('floatTextDupChk').checked);
+
+  let onZeroAction = { action: 'none' };
+  const zAct = (document.getElementById('floatTextOnZeroSel') || {}).value || 'none';
+  if (cdSec > 0 && zAct !== 'none') {
+    onZeroAction = { action: zAct };
+    if (zAct === 'game') {
+      onZeroAction.game_type = (document.getElementById('floatTextZeroGameSel') || {}).value || 'random';
+    } else if (zAct === 'music') {
+      onZeroAction.query = ((document.getElementById('floatTextZeroMusicInp') || {}).value || '').trim();
+    } else if (zAct === 'open_url') {
+      onZeroAction.url = ((document.getElementById('floatTextZeroUrlInp') || {}).value || '').trim();
+    } else if (zAct === 'media_queue') {
+      const mMode = (document.getElementById('floatTextZeroMediaMode') || {}).value || 'fullscreen_timed';
+      const mUrl = ((document.getElementById('floatTextZeroMediaUrl') || {}).value || '').trim();
+      onZeroAction.widget_mode = mMode;
+      if (mUrl) {
+        onZeroAction.items = [{ kind: /\.(mp4|webm|mov|mkv)$/i.test(mUrl) ? 'video' : 'image', url: mUrl, filename: 'zero_media.jpg', duration_sec: 8, start_sec: 0 }];
+      } else if (mediaQueue.length > 0) {
+        showToast('Preparando multimedia para el contador...');
+        const prepared = await prepareMediaQueuePayload(5);
+        if (prepared.length) onZeroAction.items = prepared;
+      }
+    }
+  }
+
   cmd({
     type: 'show_text_widget',
     text: frames.length ? frames[0] : txt,
     frames: frames,
     frame_ms: frameMs,
     countdown_sec: cdSec,
+    on_zero_action: onZeroAction,
     mode: mode,
     duration_sec: dur,
     count: cnt,
@@ -3995,15 +4134,69 @@ function editQueuedPhoto(idx) {
 }
 
 async function uploadQueueItemLan(fileOrBlob, filename) {
+  const safeName = String(filename || 'qitem.bin').replace(/[^\x20-\x7E]/g, '_');
   const r = await fetch(lanBaseUrl + '/api/upload_media_item', {
     method: 'POST',
     headers: {
       'Authorization': 'Bearer ' + tok.value.trim(),
-      'X-Filename': filename || 'qitem.bin'
+      'X-Filename': safeName
     },
     body: fileOrBlob
   });
   return await r.json();
+}
+
+async function uploadMediaBlobCloud(fileOrBlob, filename, mime) {
+  const safeName = String(filename || 'media.bin').replace(/[^\x20-\x7E]/g, '_');
+  const r = await fetch('/api/media_blob', {
+    method: 'POST',
+    headers: {
+      'Authorization': 'Bearer ' + tok.value.trim(),
+      'X-Filename': safeName,
+      'X-Mime': mime || 'application/octet-stream'
+    },
+    body: fileOrBlob
+  });
+  return await r.json();
+}
+
+async function prepareMediaQueuePayload(durPerPhoto) {
+  const payloadItems = [];
+  for (let i = 0; i < mediaQueue.length; i++) {
+    const it = mediaQueue[i];
+    showToast(`Subiendo (${i + 1}/${mediaQueue.length})...`);
+    if (it.url) {
+      payloadItems.push({ kind: it.kind, url: it.url, fallback_url: it.fallback_url || '', filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
+      continue;
+    }
+    let blob = it.file;
+    if (!blob && it.b64) {
+      const bin = atob(it.b64);
+      const arr = new Uint8Array(bin.length);
+      for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+      blob = new Blob([arr], { type: it.mime || 'application/octet-stream' });
+    }
+    if (!blob) continue;
+    let uploaded = false;
+    if (lanBaseUrl) {
+      try {
+        const up = await uploadQueueItemLan(blob, it.name);
+        if (up && up.ok && up.local_path) {
+          payloadItems.push({ kind: it.kind, local_path: up.local_path, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
+          uploaded = true;
+        }
+      } catch (e) {}
+    }
+    if (!uploaded) {
+      try {
+        const upC = await uploadMediaBlobCloud(blob, it.name, it.mime);
+        if (upC && upC.ok && upC.url) {
+          payloadItems.push({ kind: it.kind, url: upC.url, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
+        }
+      } catch (e) {}
+    }
+  }
+  return payloadItems;
 }
 
 async function sendMediaQueueToPc() {
@@ -4012,38 +4205,7 @@ async function sendMediaQueueToPc() {
   const durPerPhoto = Math.max(1, parseInt(document.getElementById('mqSecInp').value || '5', 10) || 5);
   const loopQ = !!(document.getElementById('mqLoopChk') && document.getElementById('mqLoopChk').checked);
   showToast('Preparando ' + mediaQueue.length + ' elemento(s) para la PC...');
-  const payloadItems = [];
-  for (let i = 0; i < mediaQueue.length; i++) {
-    const it = mediaQueue[i];
-    showToast(`Subiendo (${i + 1}/${mediaQueue.length})...`);
-    if (it.url) {
-      payloadItems.push({ kind: it.kind, url: it.url, fallback_url: it.fallback_url || '', filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
-    } else if (lanBaseUrl && (it.file || it.b64)) {
-      let blob = it.file;
-      if (!blob && it.b64) {
-        const bin = atob(it.b64);
-        const arr = new Uint8Array(bin.length);
-        for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
-        blob = new Blob([arr], { type: it.mime || 'application/octet-stream' });
-      }
-      const up = await uploadQueueItemLan(blob, it.name);
-      if (up && up.ok && up.local_path) {
-        payloadItems.push({ kind: it.kind, local_path: up.local_path, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
-      }
-    } else {
-      let b64 = it.b64;
-      if (!b64 && it.file) {
-        b64 = await new Promise(res => {
-          const rd = new FileReader();
-          rd.onload = () => { const s = String(rd.result || ''); res(s.includes(',') ? s.split(',')[1] : s); };
-          rd.readAsDataURL(it.file);
-        });
-      }
-      if (b64) {
-        payloadItems.push({ kind: it.kind, data_b64: b64, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
-      }
-    }
-  }
+  const payloadItems = await prepareMediaQueuePayload(durPerPhoto);
   if (!payloadItems.length) { showToast('No se pudieron subir los archivos'); return; }
   await cmd({ type: 'play_media_queue', items: payloadItems, widget_mode: mode, loop: loopQ });
   showToast('Mostrando cola en la PC');
