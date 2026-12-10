@@ -234,6 +234,14 @@ def ws_endpoint(ws):
                     with lock:
                         if dev_id in devices:
                             devices[dev_id]["apps"] = msg.get("apps", [])
+            elif ev == "music_search_results":
+                req_id = str(msg.get("req_id") or "")
+                res_list = msg.get("results") or []
+                with lock:
+                    waiter = music_search_waiters.get(req_id)
+                    if waiter is not None:
+                        waiter["results"] = res_list
+                        waiter["ev"].set()
             elif ev == "app_launch_result":
                 dev_id = msg.get("device_id") or registered_id
                 if dev_id:
@@ -371,6 +379,29 @@ def send_command(dev_id):
     return jsonify({"ok": True, "live_ws": live, "command": cmd})
 
 
+music_search_waiters = {}
+
+
+@app.route("/api/devices/<dev_id>/music/search", methods=["GET"])
+def music_search_on_device(dev_id):
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify({"ok": True, "results": []})
+    req_id = f"ms_{int(time.time()*1000)}_{len(music_search_waiters)}"
+    ev = threading.Event()
+    waiter = {"ev": ev, "results": []}
+    with lock:
+        music_search_waiters[req_id] = waiter
+    delivered = _dispatch_command(dev_id, {"type": "music_search_pc", "query": q, "req_id": req_id})
+    if delivered:
+        ev.wait(timeout=12.0)
+    with lock:
+        music_search_waiters.pop(req_id, None)
+    if waiter["results"]:
+        return jsonify({"ok": True, "results": waiter["results"], "source": "pc_youtube"})
+    return music_search()
+
+
 @app.route("/api/music/search", methods=["GET"])
 def music_search():
     q = (request.args.get("q") or "").strip()
@@ -417,13 +448,13 @@ def media_search():
         pass
     ftype = "video" if kind == "video" else "bitmap"
     try:
-        hdr = {"User-Agent": "EmisorRemotoMediaSearch/1.0 (https://emisor-control-remoto.onrender.com)"}
+        hdr = {"User-Agent": "EmisorRemotoMediaSearch/1.0 (https://emisor-control-remoto.onrender.com; contact@emisor.app)"}
         r = http_requests.get(
             "https://commons.wikimedia.org/w/api.php",
             params={
                 "action": "query", "format": "json", "generator": "search",
-                "gsrnamespace": 6, "gsrsearch": f"filetype:{ftype} {search_terms}", "gsrlimit": 12,
-                "prop": "imageinfo", "iiprop": "url|mime", "iiurlwidth": 400,
+                "gsrnamespace": 6, "gsrsearch": f"filetype:{ftype} {search_terms}", "gsrlimit": 16,
+                "prop": "imageinfo", "iiprop": "url|mime", "iiurlwidth": 1280 if kind != "video" else 480,
             },
             headers=hdr, timeout=10,
         )
@@ -431,18 +462,23 @@ def media_search():
         out = []
         for p in pages.values():
             ii = (p.get("imageinfo") or [{}])[0]
-            u = ii.get("url")
-            th = ii.get("thumburl") or u
-            if not u:
+            orig_u = ii.get("url")
+            th = ii.get("thumburl") or orig_u
+            mm = str(ii.get("mime") or ("video/webm" if kind == "video" else "image/jpeg")).lower()
+            if not orig_u:
                 continue
+            if kind != "video" and any(x in mm for x in ("svg", "pdf", "djvu", "tiff")):
+                continue
+            primary_u = th if (kind != "video" and th) else orig_u
             out.append({
                 "title": str(p.get("title", "")).replace("File:", ""),
                 "thumb_url": th,
-                "url": u,
-                "mime": ii.get("mime", "video/webm" if kind == "video" else "image/jpeg"),
+                "url": primary_u,
+                "fallback_url": orig_u,
+                "mime": "image/jpeg" if (kind != "video" and th) else mm,
                 "kind": "video" if kind == "video" else "image",
             })
-        return jsonify({"ok": True, "results": out, "used_query": search_terms})
+        return jsonify({"ok": True, "results": out[:12], "used_query": search_terms})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "results": []}), 502
 
@@ -1432,6 +1468,8 @@ UI_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-soft" type="button" onclick="startPcGame('intruder')">El Intruso</button>
         <button class="btn btn-soft" type="button" onclick="startPcGame('riddle')">Acertijo</button>
         <button class="btn btn-soft" type="button" onclick="startPcGame('chain')">Cálculo 3 Pasos</button>
+        <button class="btn btn-emerald" type="button" onclick="startPcGame('wordle_word')">🟩 Wordle Palabras</button>
+        <button class="btn btn-amber" type="button" onclick="startPcGame('wordle_date')">📅 Wordle Fechas</button>
       </div>
       <button class="btn btn-outline-danger btn-block" type="button" onclick="stopPcGame()">Quitar juego de la PC</button>
     </article>
@@ -1472,6 +1510,12 @@ UI_HTML = r"""<!DOCTYPE html>
           <span>Voz</span>
         </button>
       </div>
+
+      <div class="row" style="margin-top:8px;">
+        <input class="input" type="text" id="wakeWordInp" style="flex:1;" value="oye pc" placeholder="Palabra de activación (ej: oye pc)" oninput="saveWakeWord(this.value)">
+        <button class="btn btn-soft btn-sm" type="button" id="wakeToggleBtn" onclick="toggleWakeWord()">👂 Escucha: OFF</button>
+      </div>
+      <div id="wakeStatusLbl" style="font-size:0.75rem; color:var(--muted); margin-top:4px;">Di tu palabra de activación + nombre de la PC + orden (ej: "Oye PC, en Laptop sube el volumen")</div>
 
       <div class="chips">
         <button class="chip" type="button" onclick="useChip('Abre Chrome con este link')">Abrir link en Chrome</button>
@@ -1717,13 +1761,20 @@ UI_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
       </div>
-      <input class="input" type="text" id="floatTextInp" placeholder="Escribe el texto que aparecerá en la PC..." onkeydown="if(event.key==='Enter'){sendFloatingText('box');}">
+      <input class="input" type="text" id="floatTextInp" placeholder="Texto principal (o varios frames separados por | como GIF)..." onkeydown="if(event.key==='Enter'){sendFloatingText('box');}">
+      <textarea class="input" id="floatTextFrames" rows="2" style="margin-top:6px; resize:vertical;" placeholder="Opcional: múltiples frases tipo GIF (una por línea o separadas por |)"></textarea>
       <div class="row" style="margin-top:8px;">
-        <label style="flex:0.7; min-width:95px; font-size:0.74rem; font-weight:600; color:var(--muted);">Segundos (0=fijo):
+        <label style="flex:0.7; min-width:85px; font-size:0.72rem; font-weight:600; color:var(--muted);">Duración (0=fijo):
           <input type="number" id="floatTextDur" class="input" min="0" value="0" placeholder="0">
         </label>
-        <label style="flex:0.7; min-width:95px; font-size:0.74rem; font-weight:600; color:var(--muted);">Cantidad inicial:
-          <input type="number" id="floatTextCount" class="input" min="1" max="20" value="1">
+        <label style="flex:0.7; min-width:85px; font-size:0.72rem; font-weight:600; color:var(--muted);">Cuenta regresiva (s):
+          <input type="number" id="floatTextCd" class="input" min="0" value="0" placeholder="0">
+        </label>
+        <label style="flex:0.6; min-width:75px; font-size:0.72rem; font-weight:600; color:var(--muted);">ms/frame:
+          <input type="number" id="floatTextFrameMs" class="input" min="150" max="6000" step="100" value="800">
+        </label>
+        <label style="flex:0.6; min-width:75px; font-size:0.72rem; font-weight:600; color:var(--muted);">Cantidad:
+          <input type="number" id="floatTextCount" class="input" min="1" max="100" value="1">
         </label>
       </div>
       <div class="toggle-tile" style="margin-top:8px; margin-bottom:0; padding:9px 12px;">
@@ -1759,6 +1810,12 @@ UI_HTML = r"""<!DOCTYPE html>
         <button id="musicRepeatBtn" class="btn btn-soft btn-sm" type="button" onclick="cycleMusicRepeat()">🔁 Repetir: OFF</button>
         <button class="btn btn-soft btn-sm" type="button" onclick="pausePcMusic()">⏹ Pausar</button>
       </div>
+      <div class="row" style="margin-bottom:8px; align-items:center;">
+        <label style="font-size:0.74rem; font-weight:600; color:var(--muted); white-space:nowrap;">Iniciar en (seg):</label>
+        <input type="number" id="musicStartSecInp" class="input" min="0" value="0" style="width:76px;" placeholder="0">
+        <input type="range" id="musicSeekRange" min="0" max="300" step="1" value="0" style="flex:1;" oninput="onMusicSeekSlide(this.value)" onchange="seekPcMusic(this.value)">
+        <span id="musicSeekLbl" style="font-size:0.74rem; font-weight:700; min-width:44px; text-align:right;">0:00</span>
+      </div>
       <div class="toggle-tile" style="margin-bottom:8px; padding:8px 10px;">
         <div class="toggle-info"><strong>Guardar música en caché de la PC</strong><span>Descarga completa antes de sonar; conserva copia oculta si se activa</span></div>
         <input type="checkbox" id="keepMusicCacheChk" style="width:20px; height:20px;">
@@ -1783,9 +1840,9 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="section-label" style="margin-top:0;">Amplificador de audio (hasta x10)</div>
+      <div class="section-label" style="margin-top:0;">Amplificador general de volumen PC y audio (hasta x10)</div>
       <div class="row" style="margin-bottom:10px;">
-        <input type="range" id="audioGainRange" min="100" max="1000" step="50" value="100" style="flex:1;" oninput="setAudioGain(this.value)">
+        <input type="range" id="audioGainRange" min="100" max="1000" step="50" value="100" style="flex:1;" oninput="setAudioGain(this.value, true)">
         <span id="audioGainLbl" style="font-size:0.82rem; font-weight:700; min-width:86px; text-align:right;">100% (1.0x)</span>
       </div>
       <canvas id="audioWaveCanvas" width="320" height="44" style="width:100%; height:44px; border-radius:9px; background:#0F172A; display:block; margin-bottom:10px;"></canvas>
@@ -1950,7 +2007,8 @@ let decodingFrame = false;
 let lanLoopTimer = null;
 let audioGain = parseFloat(localStorage.getItem('emisor_audio_gain') || '1') || 1.0;
 
-function setAudioGain(pctVal) {
+let _ampSendTs = 0;
+function setAudioGain(pctVal, sendToPc) {
   const pct = Math.max(100, Math.min(1000, parseInt(pctVal || '100', 10) || 100));
   audioGain = pct / 100.0;
   localStorage.setItem('emisor_audio_gain', String(audioGain));
@@ -1960,6 +2018,13 @@ function setAudioGain(pctVal) {
   if (lbl) lbl.textContent = pct + '% (' + audioGain.toFixed(1) + 'x)';
   if (window.AndroidAudio && typeof window.AndroidAudio.setGain === 'function') {
     try { window.AndroidAudio.setGain(audioGain); } catch (e) {}
+  }
+  if (sendToPc) {
+    const now = Date.now();
+    if (now - _ampSendTs >= 60) {
+      _ampSendTs = now;
+      cmd({ type: 'set_audio_amplifier', gain: audioGain });
+    }
   }
 }
 
@@ -2185,14 +2250,43 @@ function stopPcGame() {
 }
 
 let musicResults = [], musicPlaylist = [];
+function fmtDur(sec) {
+  const s = Math.max(0, parseInt(sec || '0', 10) || 0);
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m + ':' + String(r).padStart(2, '0');
+}
+function onMusicSeekSlide(v) {
+  const s = Math.max(0, parseInt(v || '0', 10) || 0);
+  const inp = document.getElementById('musicStartSecInp');
+  const lbl = document.getElementById('musicSeekLbl');
+  if (inp) inp.value = String(s);
+  if (lbl) lbl.textContent = fmtDur(s);
+}
+function seekPcMusic(v) {
+  const s = Math.max(0, parseInt(v || '0', 10) || 0);
+  onMusicSeekSlide(s);
+  cmd({ type: 'music_seek', sec: s });
+  showToast('Saltando a ' + fmtDur(s) + ' en la PC');
+}
 async function searchMusic() {
   const q = (document.getElementById('musicSearchInp').value || '').trim();
   if (!q) { showToast('Escribe una canción o artista'); return; }
-  showToast('Buscando música...');
+  showToast('Buscando canciones completas en la PC...');
   try {
-    const r = await fetch('/api/music/search?q=' + encodeURIComponent(q), { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
-    const j = await r.json();
-    musicResults = j.results || [];
+    let j = null;
+    if (lanBaseUrl) {
+      const rLan = await fetch(lanBaseUrl + '/api/music_search_pc?q=' + encodeURIComponent(q), { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
+      j = await rLan.json();
+    } else {
+      const devId = document.getElementById('devSel').value;
+      const url = devId
+        ? ('/api/devices/' + encodeURIComponent(devId) + '/music/search?q=' + encodeURIComponent(q))
+        : ('/api/music/search?q=' + encodeURIComponent(q));
+      const r = await fetch(url, { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
+      j = await r.json();
+    }
+    musicResults = (j && j.results) || [];
     renderMusicResults();
   } catch (e) {
     showToast('Error buscando música');
@@ -2209,10 +2303,10 @@ function renderMusicResults() {
     <div class="toggle-tile" style="margin-bottom:0; padding:8px;">
       <div class="toggle-info" style="min-width:0; flex:1;">
         <strong style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(m.title)}</strong>
-        <span>${esc(m.artist)}</span>
+        <span>${esc(m.artist || 'YouTube')}${m.duration ? ' · ' + fmtDur(m.duration) : ''}</span>
       </div>
       <div class="row" style="gap:4px;">
-        <button class="btn btn-soft btn-sm" type="button" onclick="previewMusic(${i})">▶ Aquí</button>
+        ${m.source !== 'youtube' && m.url ? `<button class="btn btn-soft btn-sm" type="button" onclick="previewMusic(${i})">▶</button>` : ''}
         <button class="btn btn-primary btn-sm" type="button" onclick="playMusicOnPc(${i})">PC</button>
         <button class="btn btn-emerald btn-sm" type="button" onclick="addToPlaylist(${i})">+</button>
       </div>
@@ -2242,8 +2336,11 @@ function playMusicOnPc(i) {
   const m = musicResults[i];
   if (!m) return;
   const keepCached = !!(document.getElementById('keepMusicCacheChk') && document.getElementById('keepMusicCacheChk').checked);
-  cmd({ type: 'music_play', tracks: [{ url: m.url, title: m.title }], repeat: musicRepeatMode, keep_cached: keepCached });
-  showToast('Descargando y reproduciendo: ' + m.title);
+  const startSec = Math.max(0, parseInt((document.getElementById('musicStartSecInp') || {}).value || '0', 10) || 0);
+  const seekRng = document.getElementById('musicSeekRange');
+  if (seekRng && m.duration > 10) seekRng.max = String(m.duration);
+  cmd({ type: 'music_play', tracks: [{ url: m.url, title: m.title, duration: m.duration || 0 }], repeat: musicRepeatMode, keep_cached: keepCached, start_sec: startSec });
+  showToast('Reproduciendo en PC desde ' + fmtDur(startSec) + ': ' + m.title);
 }
 function addToPlaylist(i) {
   const m = musicResults[i];
@@ -2256,7 +2353,7 @@ function renderPlaylist() {
   const box = document.getElementById('musicPlaylistBox');
   box.innerHTML = musicPlaylist.map((m, i) => `
     <div class="toggle-tile" style="margin-bottom:0; padding:6px 8px;">
-      <div class="toggle-info"><strong>${esc(m.title)}</strong><span>${esc(m.artist)}</span></div>
+      <div class="toggle-info"><strong>${esc(m.title)}</strong><span>${esc(m.artist || '')}${m.duration ? ' · ' + fmtDur(m.duration) : ''}</span></div>
       <button class="btn btn-outline-danger btn-sm" type="button" onclick="musicPlaylist.splice(${i},1);renderPlaylist();">✕</button>
     </div>
   `).join('');
@@ -2264,9 +2361,10 @@ function renderPlaylist() {
 function playMusicPlaylist() {
   if (!musicPlaylist.length) { showToast('Playlist vacía'); return; }
   const keepCached = !!(document.getElementById('keepMusicCacheChk') && document.getElementById('keepMusicCacheChk').checked);
-  const trks = musicPlaylist.map(m => ({ url: m.url, title: m.title }));
-  cmd({ type: 'music_play', tracks: trks, repeat: musicRepeatMode, keep_cached: keepCached });
-  showToast('Descargando playlist en la PC (' + trks.length + ')...');
+  const startSec = Math.max(0, parseInt((document.getElementById('musicStartSecInp') || {}).value || '0', 10) || 0);
+  const trks = musicPlaylist.map(m => ({ url: m.url, title: m.title, duration: m.duration || 0 }));
+  cmd({ type: 'music_play', tracks: trks, repeat: musicRepeatMode, keep_cached: keepCached, start_sec: startSec });
+  showToast('Reproduciendo playlist en PC (' + trks.length + ')...');
 }
 function stopPcMusic() {
   cmd({ type: 'music_stop' });
@@ -2571,6 +2669,13 @@ function useChip(text) {
 }
 
 function startVoiceInput() {
+  if (window.AndroidVoice && typeof window.AndroidVoice.listenOnce === 'function') {
+    const btn = document.getElementById('voiceBtn');
+    if (btn) btn.textContent = 'Escuchando...';
+    appendChat('sys', 'Escuchando instrucción de voz (nativo)...');
+    window.AndroidVoice.listenOnce();
+    return;
+  }
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
     appendChat('sys', 'Tu navegador no soporta dictado de voz. Usa el campo de texto.');
@@ -2582,14 +2687,122 @@ function startVoiceInput() {
   btn.textContent = 'Escuchando...';
   appendChat('sys', 'Escuchando instrucción de voz...');
   r.onresult = (e) => {
-    document.getElementById('aiPromptInp').value = e.results[0][0].transcript;
-    sendAiPrompt();
+    const tr = e.results[0][0].transcript;
+    handleVoiceCommandWithPcMatch(tr, false);
   };
   r.onerror = () => appendChat('err', 'No se pudo capturar el audio de voz.');
   r.onend = () => {
     btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg><span>Voz</span>';
   };
   r.start();
+}
+
+let wakeWordActive = false;
+let wakeRecognition = null;
+function _normSp(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+}
+function getWakeWord() {
+  return (localStorage.getItem('emisor_wake_word') || 'oye pc').trim() || 'oye pc';
+}
+function saveWakeWord(v) {
+  const clean = String(v || '').trim() || 'oye pc';
+  localStorage.setItem('emisor_wake_word', clean);
+}
+(function initWakeInp() {
+  const inp = document.getElementById('wakeWordInp');
+  if (inp) inp.value = getWakeWord();
+})();
+
+function handleVoiceCommandWithPcMatch(rawTranscript, requireWake) {
+  const raw = String(rawTranscript || '').trim();
+  if (!raw) return;
+  let cmdText = raw;
+  if (requireWake) {
+    const ww = _normSp(getWakeWord());
+    const nRaw = _normSp(raw);
+    const idx = nRaw.indexOf(ww);
+    if (idx === -1) return;
+    cmdText = raw.slice(idx + ww.length).replace(/^[\s,.:;-]+/, '').trim();
+    if (!cmdText) {
+      showToast('Palabra de activación detectada: di tu orden');
+      return;
+    }
+  }
+  const nCmd = _normSp(cmdText);
+  const sel = document.getElementById('devSel');
+  if (sel && Array.isArray(devs) && devs.length > 0) {
+    let matched = null;
+    for (const d of devs) {
+      const dn = _normSp(d.device_name || d.device_id || '');
+      if (dn && dn.length >= 2 && nCmd.includes(dn)) {
+        matched = d;
+        break;
+      }
+    }
+    if (matched && sel.value !== matched.device_id) {
+      sel.value = matched.device_id;
+      appendChat('sys', '🎯 PC seleccionada por voz: ' + (matched.device_name || matched.device_id));
+      showToast('PC objetivo: ' + (matched.device_name || matched.device_id));
+    }
+  }
+  const inp = document.getElementById('aiPromptInp');
+  if (inp) inp.value = cmdText;
+  sendAiPrompt();
+}
+
+window.onNativeVoiceResult = function(transcript, isWakeMode) {
+  const btn = document.getElementById('voiceBtn');
+  if (btn) btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg><span>Voz</span>';
+  handleVoiceCommandWithPcMatch(transcript, !!isWakeMode);
+};
+
+function toggleWakeWord() {
+  wakeWordActive = !wakeWordActive;
+  const btn = document.getElementById('wakeToggleBtn');
+  const lbl = document.getElementById('wakeStatusLbl');
+  const ww = getWakeWord();
+  if (window.AndroidVoice && typeof window.AndroidVoice.setWakeListening === 'function') {
+    try { window.AndroidVoice.setWakeListening(wakeWordActive); } catch (e) {}
+    if (btn) btn.textContent = wakeWordActive ? '👂 Escucha: ON' : '👂 Escucha: OFF';
+    if (lbl) lbl.textContent = wakeWordActive ? `Escuchando "${ww}" en segundo plano...` : 'Escucha continua desactivada';
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    wakeWordActive = false;
+    showToast('Tu navegador no soporta escucha continua');
+    return;
+  }
+  if (wakeWordActive) {
+    if (btn) btn.textContent = '👂 Escucha: ON';
+    if (lbl) lbl.textContent = `Escuchando "${ww}"... di "${ww} + nombre de PC + orden"`;
+    const startLoop = () => {
+      if (!wakeWordActive) return;
+      try {
+        wakeRecognition = new SR();
+        wakeRecognition.lang = 'es-ES';
+        wakeRecognition.continuous = true;
+        wakeRecognition.interimResults = false;
+        wakeRecognition.onresult = (e) => {
+          for (let i = e.resultIndex; i < e.results.length; i++) {
+            if (e.results[i].isFinal) {
+              handleVoiceCommandWithPcMatch(e.results[i][0].transcript, true);
+            }
+          }
+        };
+        wakeRecognition.onend = () => { if (wakeWordActive) setTimeout(startLoop, 350); };
+        wakeRecognition.onerror = () => { if (wakeWordActive) setTimeout(startLoop, 800); };
+        wakeRecognition.start();
+      } catch (e) {}
+    };
+    startLoop();
+  } else {
+    if (btn) btn.textContent = '👂 Escucha: OFF';
+    if (lbl) lbl.textContent = 'Escucha continua desactivada';
+    try { if (wakeRecognition) wakeRecognition.stop(); } catch (e) {}
+    wakeRecognition = null;
+  }
 }
 
 async function sendAiPrompt() {
@@ -3385,13 +3598,33 @@ async function sendSelectedVideo() {
 
 function sendFloatingText(mode) {
   const txt = document.getElementById('floatTextInp').value.trim();
-  if (!txt) { showToast('Escribe un texto primero'); return; }
+  const rawFramesTxt = (document.getElementById('floatTextFrames') ? document.getElementById('floatTextFrames').value : '').trim();
+  const cdSec = Math.max(0, parseInt((document.getElementById('floatTextCd') || {}).value || '0', 10) || 0);
+  const frameMs = Math.max(150, Math.min(6000, parseInt((document.getElementById('floatTextFrameMs') || {}).value || '800', 10) || 800));
+  let frames = [];
+  if (rawFramesTxt) {
+    frames = rawFramesTxt.split(/[\n|]+/).map(s => s.trim()).filter(Boolean);
+  } else if (txt.includes('|')) {
+    frames = txt.split('|').map(s => s.trim()).filter(Boolean);
+  }
+  if (!txt && !frames.length && cdSec <= 0) { showToast('Escribe un texto, frames o cuenta regresiva'); return; }
   const dur = Math.max(0, parseInt(document.getElementById('floatTextDur').value || '0', 10) || 0);
   const hardMax = 100;
   const maxLim = Math.max(1, Math.min(hardMax, mode === 'dvd' ? (appCfg.maxDvd || 10) : (appCfg.maxBox || 20)));
   const cnt = Math.max(1, Math.min(maxLim, parseInt((document.getElementById('floatTextCount') || {}).value || '1', 10) || 1));
   const dup = !!(document.getElementById('floatTextDupChk') && document.getElementById('floatTextDupChk').checked);
-  cmd({ type: 'show_text_widget', text: txt, mode: mode, duration_sec: dur, count: cnt, duplicate: dup, max_limit: maxLim });
+  cmd({
+    type: 'show_text_widget',
+    text: frames.length ? frames[0] : txt,
+    frames: frames,
+    frame_ms: frameMs,
+    countdown_sec: cdSec,
+    mode: mode,
+    duration_sec: dur,
+    count: cnt,
+    duplicate: dup,
+    max_limit: maxLim
+  });
   showToast(mode === 'dvd' ? 'Texto DVD enviado' : 'Texto flotante enviado');
 }
 
@@ -3703,6 +3936,7 @@ function addSearchMediaToQueue(i) {
     kind: it.kind,
     mime: it.mime,
     url: it.url,
+    fallback_url: it.fallback_url || '',
     file: null,
     b64: null
   });
@@ -3783,7 +4017,7 @@ async function sendMediaQueueToPc() {
     const it = mediaQueue[i];
     showToast(`Subiendo (${i + 1}/${mediaQueue.length})...`);
     if (it.url) {
-      payloadItems.push({ kind: it.kind, url: it.url, filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
+      payloadItems.push({ kind: it.kind, url: it.url, fallback_url: it.fallback_url || '', filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
     } else if (lanBaseUrl && (it.file || it.b64)) {
       let blob = it.file;
       if (!blob && it.b64) {
