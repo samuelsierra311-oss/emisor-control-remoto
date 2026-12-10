@@ -3,10 +3,17 @@ import re
 import time
 import json
 import uuid
+import base64
 import tempfile
 import threading
 import requests as http_requests
 from flask import Flask, request, jsonify, Response, send_file
+
+try:
+    import yt_dlp
+    HAS_YTDLP = True
+except Exception:
+    HAS_YTDLP = False
 from flask_sock import Sock
 
 app = Flask(__name__)
@@ -65,7 +72,7 @@ class KeyRotator5:
         with self.lock:
             return [{"index": i + 1, "key": self.keys[i], "available": now >= self.cooldowns[i]} for i in range(len(self.keys))]
 
-    def call_gemini(self, prompt_text, system_instruction=""):
+    def call_gemini_parts(self, parts, system_instruction=""):
         with self.lock:
             total = len(self.keys)
             order = [(self.cursor + i) % total for i in range(total)]
@@ -76,11 +83,11 @@ class KeyRotator5:
             if not k or k.startswith("API_KEY_") or time.time() < self.cooldowns[idx]:
                 continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={k}"
-            payload = {"contents": [{"parts": [{"text": prompt_text}]}]}
+            payload = {"contents": [{"parts": parts}]}
             if system_instruction:
                 payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
             try:
-                r = http_requests.post(url, json=payload, timeout=18)
+                r = http_requests.post(url, json=payload, timeout=22)
                 if r.status_code == 429:
                     with self.lock:
                         self.cooldowns[idx] = time.time() + 25.0
@@ -97,6 +104,9 @@ class KeyRotator5:
             except Exception as e:
                 last_err = f"Clave #{idx+1}: {e}"
         return False, f"Fallo con {total} APIs ({last_err})", None
+
+    def call_gemini(self, prompt_text, system_instruction=""):
+        return self.call_gemini_parts([{"text": prompt_text}], system_instruction=system_instruction)
 
 
 rotator = KeyRotator5(DEFAULT_AI_KEYS)
@@ -236,6 +246,35 @@ def ws_endpoint(ws):
                     with lock:
                         if dev_id in devices:
                             devices[dev_id]["apps"] = msg.get("apps", [])
+            elif ev == "running_apps_list":
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    with lock:
+                        if dev_id in devices:
+                            devices[dev_id]["running_apps"] = msg.get("items", [])
+            elif ev == "clipboard_content":
+                dev_id = msg.get("device_id") or registered_id
+                if dev_id:
+                    with lock:
+                        if dev_id in devices:
+                            devices[dev_id]["clipboard_text"] = msg.get("text", "")
+            elif ev == "library_index":
+                items_in = msg.get("items") or []
+                with lock:
+                    st = _load_drive_store()
+                    existing_by_id = {x.get("id"): x for x in st.get("items", []) if isinstance(x, dict) and x.get("id")}
+                    merged = []
+                    for it in items_in:
+                        if not isinstance(it, dict):
+                            continue
+                        prev = existing_by_id.get(it.get("id"), {})
+                        merged.append({**prev, **it})
+                    seen_ids = {x.get("id") for x in merged}
+                    for it in st.get("items", []):
+                        if isinstance(it, dict) and it.get("id") not in seen_ids and it.get("drive_url"):
+                            merged.append(it)
+                    st["items"] = merged[:200]
+                    _save_drive_store(st)
             elif ev == "music_search_results":
                 req_id = str(msg.get("req_id") or "")
                 res_list = msg.get("results") or []
@@ -305,6 +344,8 @@ def list_devices():
                 "sys_info": d.get("sys_info", {}),
                 "external_devices": d.get("external_devices", []),
                 "apps": d.get("apps", []),
+                "running_apps": d.get("running_apps", []),
+                "clipboard_text": d.get("clipboard_text", ""),
                 "frame_jpeg_b64": d.get("frame_jpeg_b64") if d.get("live_view_enabled") else None,
             })
         logs_copy = list(audit_logs[-35:])
@@ -428,26 +469,365 @@ def download_media_blob(blob_id):
     return send_file(m["path"], mimetype=m.get("mime", "application/octet-stream"), download_name=m.get("filename", "media.bin"))
 
 
+DRIVE_ROOT_URL = "https://drive.google.com/drive/folders/11RmFdS0BOj27SouKPjYZd0DkHp6O45G_"
+DRIVE_MEDIA_FOLDER_URL = "https://drive.google.com/drive/folders/10MfTpojXGcx8KBiU0-VDnOh92mflf64R"
+DRIVE_LIBRARY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "drive_library_store.json")
+
+
+def _load_drive_store():
+    default = {
+        "folder_url": DRIVE_MEDIA_FOLDER_URL,
+        "root_url": DRIVE_ROOT_URL,
+        "bridge_url": os.environ.get("DRIVE_BRIDGE_URL", ""),
+        "items": [],
+    }
+    try:
+        if os.path.isfile(DRIVE_LIBRARY_FILE):
+            with open(DRIVE_LIBRARY_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f) or {}
+                if isinstance(d, dict):
+                    default.update(d)
+    except Exception:
+        pass
+    return default
+
+
+def _save_drive_store(st):
+    try:
+        with open(DRIVE_LIBRARY_FILE, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _infer_kind_from_mime(mime, name):
+    m = (mime or "").lower()
+    n = (name or "").lower()
+    if m.startswith("audio/") or n.endswith((".wav", ".ogg")):
+        return "audio"
+    if n.endswith((".mp3", ".m4a", ".flac", ".aac")):
+        return "music"
+    if m.startswith("video/") or n.endswith((".mp4", ".webm", ".mkv", ".mov", ".avi", ".3gp")):
+        return "video"
+    return "image"
+
+
+@app.route("/api/drive/config", methods=["GET", "POST"])
+def api_drive_config():
+    with lock:
+        st = _load_drive_store()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            if "bridge_url" in body:
+                st["bridge_url"] = str(body.get("bridge_url") or "").strip()
+            if body.get("folder_url"):
+                st["folder_url"] = str(body.get("folder_url") or "").strip()
+            _save_drive_store(st)
+        return jsonify({
+            "ok": True,
+            "bridge_url": st.get("bridge_url", ""),
+            "folder_url": st.get("folder_url", DRIVE_MEDIA_FOLDER_URL),
+            "root_url": st.get("root_url", DRIVE_ROOT_URL),
+        })
+
+
+@app.route("/api/library", methods=["GET"])
+def api_library_list():
+    dev_id = (request.args.get("device_id") or "").strip()
+    if dev_id:
+        _dispatch_command(dev_id, {"type": "library_list"})
+    with lock:
+        st = _load_drive_store()
+    bridge = (st.get("bridge_url") or "").strip()
+    items = list(st.get("items", []))
+    if bridge:
+        try:
+            r = http_requests.get(bridge, timeout=8)
+            j = r.json() if r.status_code == 200 else {}
+            if j.get("ok") and isinstance(j.get("items"), list):
+                by_fid = {x.get("drive_file_id"): x for x in items if x.get("drive_file_id")}
+                for g in j["items"]:
+                    fid = g.get("drive_file_id")
+                    if not fid:
+                        continue
+                    if fid not in by_fid:
+                        k = _infer_kind_from_mime(g.get("mime", ""), g.get("name", ""))
+                        items.insert(0, {
+                            "id": "drv_" + fid[:10],
+                            "name": g.get("name", "Archivo Drive"),
+                            "kind": k,
+                            "mime": g.get("mime", ""),
+                            "drive_url": g.get("drive_url", ""),
+                            "drive_file_id": fid,
+                            "size": g.get("size", 0),
+                            "created_ts": g.get("created_ts", int(time.time())),
+                        })
+                with lock:
+                    st2 = _load_drive_store()
+                    st2["items"] = items[:200]
+                    _save_drive_store(st2)
+        except Exception:
+            pass
+    return jsonify({
+        "ok": True,
+        "items": items,
+        "folder_url": st.get("folder_url", DRIVE_MEDIA_FOLDER_URL),
+        "root_url": st.get("root_url", DRIVE_ROOT_URL),
+        "bridge_connected": bool(bridge),
+    })
+
+
+@app.route("/api/library/upload", methods=["POST"])
+def api_library_upload():
+    body = request.get_json(silent=True) or {}
+    dev_id = str(body.get("device_id") or "").strip()
+    name = str(body.get("name") or body.get("filename") or f"item_{int(time.time())}.bin").strip()
+    kind = str(body.get("kind") or _infer_kind_from_mime(body.get("mime", ""), name)).lower()
+    mime = str(body.get("mime") or ("audio/wav" if kind == "audio" else ("video/mp4" if kind == "video" else "image/jpeg")))
+    data_b64 = body.get("data_b64") or ""
+    url_src = str(body.get("url") or "").strip()
+    query_mus = str(body.get("query") or "").strip()
+    item_id = uuid.uuid4().hex[:12]
+    drive_url = url_src
+    drive_fid = ""
+    blob_url = ""
+
+    with lock:
+        bridge = (_load_drive_store().get("bridge_url") or "").strip()
+
+    if bridge and data_b64:
+        try:
+            r = http_requests.post(bridge, json={"action": "upload", "name": name, "mime": mime, "data_b64": data_b64}, timeout=35)
+            jr = r.json() if r.status_code == 200 else {}
+            if jr.get("ok") and jr.get("drive_url"):
+                drive_url = jr["drive_url"]
+                drive_fid = jr.get("drive_file_id", "")
+        except Exception:
+            pass
+
+    if not drive_url and data_b64:
+        try:
+            raw = base64.b64decode(data_b64)
+            bid = uuid.uuid4().hex
+            safe_fn = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(name))[:60] or "lib.bin"
+            p = os.path.join(MEDIA_BLOB_DIR, f"{bid}_{safe_fn}")
+            with open(p, "wb") as f:
+                f.write(raw)
+            with lock:
+                media_blob_meta[bid] = {"path": p, "filename": safe_fn, "mime": mime, "ts": time.time()}
+            blob_url = f"{request.url_root.rstrip('/')}/api/media_blob/{bid}?token={SECRET_TOKEN}"
+        except Exception:
+            pass
+
+    entry = {
+        "id": item_id,
+        "name": name,
+        "kind": kind,
+        "mime": mime,
+        "drive_url": drive_url or blob_url,
+        "drive_file_id": drive_fid,
+        "query": query_mus,
+        "created_ts": int(time.time()),
+    }
+    with lock:
+        st = _load_drive_store()
+        st["items"] = ([entry] + [x for x in st.get("items", []) if x.get("id") != item_id])[:200]
+        _save_drive_store(st)
+
+    if dev_id:
+        pc_cmd = {"type": "library_save", "id": item_id, "name": name, "kind": kind, "mime": mime, "drive_url": drive_url, "drive_file_id": drive_fid, "query": query_mus}
+        if drive_url:
+            pc_cmd["url"] = drive_url
+        elif blob_url:
+            pc_cmd["url"] = blob_url
+        elif url_src:
+            pc_cmd["url"] = url_src
+        elif data_b64 and len(data_b64) < 600000:
+            pc_cmd["data_b64"] = data_b64
+        _dispatch_command(dev_id, pc_cmd)
+    return jsonify({"ok": True, "item": entry, "drive_uploaded": bool(drive_fid)})
+
+
+@app.route("/api/library/save_audio_ai", methods=["POST"])
+def api_library_save_audio_ai():
+    body = request.get_json(silent=True) or {}
+    data_b64 = body.get("data_b64") or ""
+    dev_id = str(body.get("device_id") or "").strip()
+    if not data_b64:
+        return jsonify({"ok": False, "error": "Sin audio"}), 400
+    ai_title = f"Nota_Audio_{time.strftime('%H_%M_%S')}"
+    try:
+        has_real = any(k and not k.startswith("API_KEY_") for k in rotator.keys)
+        if has_real:
+            ok_ai, raw_name, _ = rotator.call_gemini_parts(
+                [
+                    {"inlineData": {"mimeType": "audio/wav", "data": data_b64}},
+                    {"text": "Escucha este audio y genera un nombre corto y descriptivo de 2 a 5 palabras en español para guardarlo como archivo (sin extensión, sin comillas)."},
+                ],
+                system_instruction="Responde SOLO el nombre corto en 2-5 palabras."
+            )
+            if ok_ai and raw_name:
+                cleaned = re.sub(r"[^A-Za-z0-9áéíóúÁÉÍÓÚñÑ _-]", "", raw_name).strip()[:45]
+                if len(cleaned) >= 2:
+                    ai_title = cleaned
+    except Exception:
+        pass
+    fname = ai_title + ".wav"
+    item_id = uuid.uuid4().hex[:12]
+    drive_url = ""
+    drive_fid = ""
+    blob_url = ""
+    with lock:
+        bridge = (_load_drive_store().get("bridge_url") or "").strip()
+    if bridge:
+        try:
+            r = http_requests.post(bridge, json={"action": "upload", "name": fname, "mime": "audio/wav", "data_b64": data_b64}, timeout=35)
+            jr = r.json() if r.status_code == 200 else {}
+            if jr.get("ok") and jr.get("drive_url"):
+                drive_url = jr["drive_url"]
+                drive_fid = jr.get("drive_file_id", "")
+        except Exception:
+            pass
+    try:
+        raw = base64.b64decode(data_b64)
+        bid = uuid.uuid4().hex
+        safe_fn = re.sub(r"[^A-Za-z0-9._-]", "_", fname)[:60] or "nota.wav"
+        p = os.path.join(MEDIA_BLOB_DIR, f"{bid}_{safe_fn}")
+        with open(p, "wb") as f:
+            f.write(raw)
+        with lock:
+            media_blob_meta[bid] = {"path": p, "filename": safe_fn, "mime": "audio/wav", "ts": time.time()}
+        blob_url = f"{request.url_root.rstrip('/')}/api/media_blob/{bid}?token={SECRET_TOKEN}"
+    except Exception:
+        pass
+
+    entry = {
+        "id": item_id,
+        "name": fname,
+        "kind": "audio",
+        "mime": "audio/wav",
+        "drive_url": drive_url or blob_url,
+        "drive_file_id": drive_fid,
+        "created_ts": int(time.time()),
+    }
+    with lock:
+        st = _load_drive_store()
+        st["items"] = ([entry] + st.get("items", []))[:200]
+        _save_drive_store(st)
+    if dev_id:
+        _dispatch_command(dev_id, {
+            "type": "library_save", "id": item_id, "name": fname, "kind": "audio", "mime": "audio/wav",
+            "url": drive_url or blob_url, "drive_url": drive_url, "drive_file_id": drive_fid,
+        })
+    return jsonify({"ok": True, "ai_title": ai_title, "item": entry, "drive_uploaded": bool(drive_fid)})
+
+
+@app.route("/api/library/delete", methods=["POST"])
+def api_library_delete():
+    body = request.get_json(silent=True) or {}
+    iid = str(body.get("item_id") or "").strip()
+    dev_id = str(body.get("device_id") or "").strip()
+    if not iid:
+        return jsonify({"ok": False, "error": "Falta item_id"}), 400
+    fid = ""
+    with lock:
+        st = _load_drive_store()
+        bridge = (st.get("bridge_url") or "").strip()
+        kept = []
+        for it in st.get("items", []):
+            if it.get("id") == iid:
+                fid = str(it.get("drive_file_id") or "")
+            else:
+                kept.append(it)
+        st["items"] = kept
+        _save_drive_store(st)
+    if bridge and fid:
+        try:
+            http_requests.post(bridge, json={"action": "delete", "drive_file_id": fid}, timeout=12)
+        except Exception:
+            pass
+    if dev_id:
+        _dispatch_command(dev_id, {"type": "library_delete", "item_id": iid})
+    return jsonify({"ok": True, "deleted": iid})
+
+
 music_search_waiters = {}
+
+
+def _yt_fast_search(q, limit=18):
+    items = []
+    try:
+        hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36", "Accept-Language": "es-ES,es;q=0.9,en;q=0.8"}
+        r = http_requests.get("https://www.youtube.com/results", params={"search_query": q}, headers=hdr, timeout=6)
+        m = re.search(r"var ytInitialData\s*=\s*(\{.*?\});</script>", r.text)
+        if m:
+            data = json.loads(m.group(1))
+            sections = (
+                data.get("contents", {})
+                .get("twoColumnSearchResultsRenderer", {})
+                .get("primaryContents", {})
+                .get("sectionListRenderer", {})
+                .get("contents", [])
+            )
+            for sec in sections:
+                for it in sec.get("itemSectionRenderer", {}).get("contents", []):
+                    vr = it.get("videoRenderer")
+                    if not vr or not vr.get("videoId"):
+                        continue
+                    vid = vr["videoId"]
+                    title = "".join(rn.get("text", "") for rn in (vr.get("title", {}).get("runs") or []))
+                    artist = "".join(rn.get("text", "") for rn in (vr.get("ownerText", {}).get("runs") or [])) or "YouTube"
+                    dur_txt = vr.get("lengthText", {}).get("simpleText", "") or ""
+                    dur_s = 0
+                    if dur_txt and ":" in dur_txt:
+                        parts = [int(x) for x in dur_txt.split(":") if x.isdigit()]
+                        if len(parts) == 2:
+                            dur_s = parts[0] * 60 + parts[1]
+                        elif len(parts) == 3:
+                            dur_s = parts[0] * 3600 + parts[1] * 60 + parts[2]
+                    thumbs = vr.get("thumbnail", {}).get("thumbnails") or []
+                    art = thumbs[0].get("url", "") if thumbs else ""
+                    if title:
+                        items.append({
+                            "id": vid,
+                            "title": title,
+                            "artist": artist,
+                            "duration": dur_s,
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                            "artwork": art,
+                            "source": "youtube",
+                        })
+                    if len(items) >= limit:
+                        return items
+    except Exception:
+        pass
+    if not items and HAS_YTDLP:
+        try:
+            opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True, "noplaylist": True}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
+            for e in (info or {}).get("entries") or []:
+                if not isinstance(e, dict):
+                    continue
+                vid = e.get("id") or ""
+                if not vid:
+                    continue
+                items.append({
+                    "id": vid,
+                    "title": str(e.get("title") or "Sin título"),
+                    "artist": str(e.get("channel") or e.get("uploader") or "YouTube"),
+                    "duration": int(e.get("duration") or 0),
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                    "artwork": "",
+                    "source": "youtube",
+                })
+        except Exception:
+            pass
+    return items
 
 
 @app.route("/api/devices/<dev_id>/music/search", methods=["GET"])
 def music_search_on_device(dev_id):
-    q = (request.args.get("q") or "").strip()
-    if not q:
-        return jsonify({"ok": True, "results": []})
-    req_id = f"ms_{int(time.time()*1000)}_{len(music_search_waiters)}"
-    ev = threading.Event()
-    waiter = {"ev": ev, "results": []}
-    with lock:
-        music_search_waiters[req_id] = waiter
-    delivered = _dispatch_command(dev_id, {"type": "music_search_pc", "query": q, "req_id": req_id})
-    if delivered:
-        ev.wait(timeout=12.0)
-    with lock:
-        music_search_waiters.pop(req_id, None)
-    if waiter["results"]:
-        return jsonify({"ok": True, "results": waiter["results"], "source": "pc_youtube"})
     return music_search()
 
 
@@ -456,23 +836,22 @@ def music_search():
     q = (request.args.get("q") or "").strip()
     if not q:
         return jsonify({"ok": True, "results": []})
+    items = _yt_fast_search(q, limit=18)
+    if items:
+        return jsonify({"ok": True, "results": items, "source": "youtube"})
     try:
-        r = http_requests.get(
-            "https://itunes.apple.com/search",
-            params={"term": q, "media": "music", "limit": 12},
-            timeout=8,
-        )
-        items = []
+        r = http_requests.get("https://itunes.apple.com/search", params={"term": q, "media": "music", "limit": 12}, timeout=6)
+        fb = []
         for it in (r.json().get("results") or []):
             if it.get("previewUrl"):
-                items.append({
+                fb.append({
                     "title": it.get("trackName", "Sin título"),
                     "artist": it.get("artistName", ""),
-                    "album": it.get("collectionName", ""),
-                    "artwork": it.get("artworkUrl60", ""),
+                    "duration": 30,
                     "url": it.get("previewUrl", ""),
+                    "source": "itunes",
                 })
-        return jsonify({"ok": True, "results": items})
+        return jsonify({"ok": True, "results": fb})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "results": []}), 502
 
@@ -481,34 +860,42 @@ def music_search():
 def media_search():
     q = (request.args.get("q") or "").strip()
     kind = (request.args.get("kind") or "image").strip().lower()
-    if not q:
-        return jsonify({"ok": True, "results": []})
-    search_terms = q
     try:
-        has_real = any(k and not k.startswith("API_KEY_") for k in rotator.keys)
-        if has_real and len(q.split()) >= 2:
-            ok_ai, ai_kw, _ = rotator.call_gemini(
-                f"Convierte esta búsqueda a 2-4 palabras clave cortas en inglés para buscar fotos/videos: {q}",
-                "Responde SOLO las palabras clave separadas por espacios, sin explicación."
-            )
-            if ok_ai and ai_kw and len(ai_kw) < 60:
-                search_terms = ai_kw.strip()
+        offset = max(0, int(request.args.get("offset", "0") or 0))
     except Exception:
-        pass
+        offset = 0
+    raw_kw = (request.args.get("raw_kw") or "").strip()
+    if not q:
+        return jsonify({"ok": True, "results": [], "next_offset": 0, "has_more": False})
+    search_terms = raw_kw or q
+    if not raw_kw:
+        try:
+            has_real = any(k and not k.startswith("API_KEY_") for k in rotator.keys)
+            if has_real and len(q.split()) >= 2:
+                ok_ai, ai_kw, _ = rotator.call_gemini(
+                    f"Convierte esta búsqueda a 2-4 palabras clave cortas en inglés para buscar fotos/videos: {q}",
+                    "Responde SOLO las palabras clave separadas por espacios, sin explicación."
+                )
+                if ok_ai and ai_kw and len(ai_kw) < 60:
+                    search_terms = ai_kw.strip()
+        except Exception:
+            pass
     ftype = "video" if kind == "video" else "bitmap"
+    out = []
+    seen_urls = set()
     try:
         hdr = {"User-Agent": "EmisorRemotoMediaSearch/1.0 (https://emisor-control-remoto.onrender.com; contact@emisor.app)"}
         r = http_requests.get(
             "https://commons.wikimedia.org/w/api.php",
             params={
                 "action": "query", "format": "json", "generator": "search",
-                "gsrnamespace": 6, "gsrsearch": f"filetype:{ftype} {search_terms}", "gsrlimit": 16,
+                "gsrnamespace": 6, "gsrsearch": f"filetype:{ftype} {search_terms}",
+                "gsrlimit": 40, "gsroffset": offset,
                 "prop": "imageinfo", "iiprop": "url|mime", "iiurlwidth": 1280 if kind != "video" else 480,
             },
             headers=hdr, timeout=10,
         )
         pages = (r.json().get("query") or {}).get("pages") or {}
-        out = []
         for p in pages.values():
             ii = (p.get("imageinfo") or [{}])[0]
             orig_u = ii.get("url")
@@ -519,6 +906,9 @@ def media_search():
             if kind != "video" and any(x in mm for x in ("svg", "pdf", "djvu", "tiff")):
                 continue
             primary_u = th if (kind != "video" and th) else orig_u
+            if primary_u in seen_urls:
+                continue
+            seen_urls.add(primary_u)
             out.append({
                 "title": str(p.get("title", "")).replace("File:", ""),
                 "thumb_url": th,
@@ -527,9 +917,41 @@ def media_search():
                 "mime": "image/jpeg" if (kind != "video" and th) else mm,
                 "kind": "video" if kind == "video" else "image",
             })
-        return jsonify({"ok": True, "results": out[:12], "used_query": search_terms})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e), "results": []}), 502
+    except Exception:
+        pass
+    if kind != "video":
+        try:
+            ov_page = (offset // 40) + 1
+            rov = http_requests.get(
+                "https://api.openverse.org/v1/images/",
+                params={"q": search_terms, "page_size": 20, "page": ov_page},
+                headers={"User-Agent": "EmisorRemoto/1.0"},
+                timeout=6,
+            )
+            if rov.status_code == 200:
+                for it in (rov.json().get("results") or []):
+                    u = it.get("url")
+                    th = it.get("thumbnail") or u
+                    if not u or u in seen_urls:
+                        continue
+                    seen_urls.add(u)
+                    out.append({
+                        "title": str(it.get("title") or "Foto")[:60],
+                        "thumb_url": th,
+                        "url": u,
+                        "fallback_url": th,
+                        "mime": "image/jpeg",
+                        "kind": "image",
+                    })
+        except Exception:
+            pass
+    return jsonify({
+        "ok": True,
+        "results": out,
+        "used_query": search_terms,
+        "next_offset": offset + 40,
+        "has_more": len(out) >= 12,
+    })
 
 
 UI_HTML = r"""<!DOCTYPE html>
@@ -1319,6 +1741,51 @@ UI_HTML = r"""<!DOCTYPE html>
     white-space: pre-wrap;
   }
 
+  /* Control Hub & Scene Navigation */
+  .hub-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
+  }
+  .hub-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 13px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--surface-soft);
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+    font-family: inherit;
+    transition: transform .12s, background .15s, border-color .15s;
+  }
+  .hub-btn:hover { background: var(--surface-hover); border-color: var(--primary); }
+  .hub-btn:active { transform: scale(0.98); }
+  .hub-ico { font-size: 1.35rem; line-height: 1; }
+  .hub-title { font-size: 0.86rem; font-weight: 700; color: var(--ink); line-height: 1.2; }
+  .hub-sub { font-size: 0.72rem; color: var(--muted); line-height: 1.25; }
+  .scene-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-bottom: 10px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .scene-bar h3 { margin: 0; font-size: 0.98rem; font-weight: 800; color: var(--ink); }
+  .ctrl-scene { display: none; }
+  #mediaSearchSceneModal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: var(--bg);
+    flex-direction: column;
+  }
+
   /* Toast */
   .toast {
     position: fixed;
@@ -1503,22 +1970,48 @@ UI_HTML = r"""<!DOCTYPE html>
         <div class="card-title-wrap">
           <div class="card-icon" style="color: var(--primary);">🧩</div>
           <div>
-            <h2>Juegos Didácticos y Retos</h2>
-            <p class="card-sub">Generación aleatoria cada vez + pistas progresivas automáticas</p>
+            <h2>14 Juegos Didácticos y Castigos</h2>
+            <p class="card-sub">Generación procedimental, El Intruso difícil (6 opciones) y castigos por errores</p>
           </div>
         </div>
       </div>
+      <div style="padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--surface-soft); margin-bottom:10px;">
+        <div class="section-label" style="margin-top:0; margin-bottom:6px;">😈 Castigo si se equivoca en el juego</div>
+        <div class="row" style="margin-bottom:6px;">
+          <label style="flex:0.7; font-size:0.72rem; font-weight:600; color:var(--muted);">Cada N errores (0=OFF):
+            <input type="number" id="gamePunishEveryInp" class="input" min="0" max="20" value="3">
+          </label>
+          <label style="flex:0.7; font-size:0.72rem; font-weight:600; color:var(--muted);">Duración (seg):
+            <input type="number" id="gamePunishSecInp" class="input" min="5" max="300" value="30">
+          </label>
+        </div>
+        <select id="gamePunishTypeSel" class="input" style="margin-bottom:6px;" onchange="document.getElementById('gamePunishAppInp').style.display=(this.value==='block_app'?'block':'none');">
+          <option value="block_app">🚫 Bloquear app más reciente / específica por X seg</option>
+          <option value="dvd_rain">🛸 Lluvia de DVDs evasivos en pantalla</option>
+          <option value="drunk_mouse">🥴 Mouse borracho durante X seg</option>
+          <option value="minimize_loop">📉 Minimizar todas sus ventanas cada 1.5s</option>
+          <option value="alarm">🚨 Alarma sonora en la PC</option>
+          <option value="invert_screen">🎨 Invertir colores de pantalla</option>
+          <option value="none">Sin castigo</option>
+        </select>
+        <input class="input" type="text" id="gamePunishAppInp" placeholder="App a bloquear (vacío = detecta la más usada recientemente, ej: chrome.exe)">
+      </div>
       <div class="power-grid" style="margin-bottom:10px;">
-        <button class="btn btn-primary" type="button" onclick="startPcGame('random')">🎲 Aleatorio</button>
+        <button class="btn btn-primary" type="button" onclick="startPcGame('random')">🎲 Aleatorio (14)</button>
         <button class="btn btn-soft" type="button" onclick="startPcGame('math')">Matemáticas</button>
         <button class="btn btn-emerald" type="button" onclick="startPcGame('sequence')">Secuencia Lógica</button>
         <button class="btn btn-amber" type="button" onclick="startPcGame('word')">Ordenar Palabra</button>
         <button class="btn btn-soft" type="button" onclick="startPcGame('memory')">Memoria Visual</button>
-        <button class="btn btn-soft" type="button" onclick="startPcGame('intruder')">El Intruso</button>
+        <button class="btn btn-danger" type="button" onclick="startPcGame('intruder')">🕵 Intruso Difícil</button>
         <button class="btn btn-soft" type="button" onclick="startPcGame('riddle')">Acertijo</button>
         <button class="btn btn-soft" type="button" onclick="startPcGame('chain')">Cálculo 3 Pasos</button>
         <button class="btn btn-emerald" type="button" onclick="startPcGame('wordle_word')">🟩 Wordle Palabras</button>
         <button class="btn btn-amber" type="button" onclick="startPcGame('wordle_date')">📅 Wordle Fechas</button>
+        <button class="btn btn-primary" type="button" onclick="startPcGame('stroop')">🎨 Trampa Colores</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('simon')">🟦 Simón 4×4</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('caesar')">🔐 Código César</button>
+        <button class="btn btn-soft" type="button" onclick="startPcGame('visual_algebra')">⚡ Álgebra Símbolos</button>
+        <button class="btn btn-amber" type="button" onclick="startPcGame('typing_rush')">⌨ Mecanografía</button>
       </div>
       <button class="btn btn-outline-danger btn-block" type="button" onclick="stopPcGame()">Quitar juego de la PC</button>
     </article>
@@ -1573,399 +2066,492 @@ UI_HTML = r"""<!DOCTYPE html>
       </div>
     </article>
 
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+    <article class="card" data-tab="control" id="controlMasterCard">
+      <div id="ctrlHubView">
+        <div class="card-head">
+          <div class="card-title-wrap">
+            <div class="card-icon" style="color: var(--primary);">🎛</div>
+            <div>
+              <h2>Centro de Control</h2>
+              <p class="card-sub">Elige un apartado para abrir su escena dedicada</p>
+            </div>
           </div>
-          <div>
-            <h2>Entradas nativas</h2>
-            <p class="card-sub">Bloqueo independiente de mouse y teclado locales en la PC</p>
-          </div>
+        </div>
+        <div class="hub-grid">
+          <button class="hub-btn" type="button" onclick="openControlScene('inputs')">
+            <span class="hub-ico">🖱</span>
+            <span class="hub-title">Entradas nativas</span>
+            <span class="hub-sub">Bloquear mouse/teclado, invertir botones, mouse borracho y trampa</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('volbright')">
+            <span class="hub-ico">🔊</span>
+            <span class="hub-title">Volumen, Brillo y Pantalla PC</span>
+            <span class="hub-sub">Sliders en vivo, monitor físico, invertir colores, disco y cálido</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('quick')">
+            <span class="hub-ico">🛠</span>
+            <span class="hub-title">Herramientas y Bromas</span>
+            <span class="hub-sub">Portapapeles, voz TTS, alertas falsas, escritura fantasma y sonidos</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('apps')">
+            <span class="hub-ico">📦</span>
+            <span class="hub-title">Programas y Procesos</span>
+            <span class="hub-sub">Abrir apps con iconos, ver abiertas, cerrar o bloquear por tiempo</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('media')">
+            <span class="hub-ico">🖼</span>
+            <span class="hub-title">Foto o Video en pantalla</span>
+            <span class="hub-sub">Buscador infinito, galería, cámara, fondo de pantalla y susto</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('text')">
+            <span class="hub-ico">💬</span>
+            <span class="hub-title">Texto, DVD y Regresiva</span>
+            <span class="hub-sub">Mensajes GIF, texto evasivo y acción al llegar a 00:00</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('music')">
+            <span class="hub-ico">🎵</span>
+            <span class="hub-title">Música y Playlist PC</span>
+            <span class="hub-sub">Búsqueda rápida, comando puro, salto de segundos y volumen máx</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('audio')">
+            <span class="hub-ico">🎙</span>
+            <span class="hub-title">Audio, Voz IA y Cámara</span>
+            <span class="hub-sub">Amplificador x10, efectos de voz, guardar con IA y cámara en vivo</span>
+          </button>
+          <button class="hub-btn" type="button" onclick="openControlScene('drive');loadDriveLibrary();">
+            <span class="hub-ico">☁️</span>
+            <span class="hub-title">Biblioteca Google Drive</span>
+            <span class="hub-sub">Fotos, videos, audios IA y música sincronizada al instante</span>
+          </button>
         </div>
       </div>
 
-      <div class="toggle-tile">
-        <div class="toggle-info">
-          <strong>Mouse nativo de la PC</strong>
-          <span id="mouseNativeSub">Estado: habilitado</span>
+      <!-- ESCENA 1: ENTRADAS NATIVAS -->
+      <div id="ctrlScene_inputs" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>🖱 Entradas nativas y Cursor</h3>
         </div>
-        <button id="mouseNativeBtn" class="btn btn-soft btn-sm" type="button" onclick="toggleNativeMouse()">Bloquear</button>
-      </div>
-
-      <div class="toggle-tile">
-        <div class="toggle-info">
-          <strong>Teclado nativo de la PC</strong>
-          <span id="kbNativeSub">Estado: habilitado</span>
+        <div class="toggle-tile">
+          <div class="toggle-info"><strong>Mouse nativo de la PC</strong><span id="mouseNativeSub">Estado: habilitado</span></div>
+          <button id="mouseNativeBtn" class="btn btn-soft btn-sm" type="button" onclick="toggleNativeMouse()">Bloquear</button>
         </div>
-        <button id="kbNativeBtn" class="btn btn-soft btn-sm" type="button" onclick="toggleNativeKeyboard()">Bloquear</button>
-      </div>
-    </article>
-
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--primary);">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-          </div>
-          <div>
-            <h2>Volumen, Brillo y Pantalla PC</h2>
-            <p class="card-sub">Control preciso de volumen, brillo y monitor físico</p>
-          </div>
+        <div class="toggle-tile">
+          <div class="toggle-info"><strong>Teclado nativo de la PC</strong><span id="kbNativeSub">Estado: habilitado</span></div>
+          <button id="kbNativeBtn" class="btn btn-soft btn-sm" type="button" onclick="toggleNativeKeyboard()">Bloquear</button>
+        </div>
+        <div class="section-label">😈 Travesuras con mouse nativo</div>
+        <div class="power-grid">
+          <button class="btn btn-soft btn-sm" id="swapMouseBtn" type="button" onclick="toggleSwapMouse()">⇄ Invertir clics mouse</button>
+          <button class="btn btn-amber btn-sm" type="button" onclick="triggerDrunkMouse(15)">🥴 Mouse borracho (15s)</button>
+          <button class="btn btn-danger btn-sm" type="button" onclick="triggerTrapCursor(12)">🪤 Encerrar cursor (12s)</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="releaseAllInputs()">🔓 Liberar todo</button>
         </div>
       </div>
-      <div class="section-label" style="margin-top:0;">Volumen del sistema</div>
-      <div class="row" style="margin-bottom:8px;">
-        <input type="range" id="volRange" min="0" max="100" value="60" style="flex:1;" oninput="onVolSlider(this.value)" onchange="sendVolLevel(this.value)">
-        <span id="volValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">60%</span>
-        <button class="btn btn-soft btn-sm" type="button" onclick="sendVol('mute')">Silenciar</button>
-      </div>
-      <div class="section-label">Brillo de pantalla (en vivo)</div>
-      <div class="row">
-        <input type="range" id="brightRange" min="10" max="100" value="70" style="flex:1;" oninput="onBrightSlider(this.value)" onchange="sendBrightness(this.value)">
-        <span id="brightValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">70%</span>
-      </div>
-      <div class="section-label">Pantalla física de la PC</div>
-      <div class="row row-stretch">
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="setMonitorPower(false)">Apagar pantalla PC</button>
-        <button class="btn btn-emerald btn-sm" type="button" onclick="setMonitorPower(true)">Encender pantalla PC</button>
-      </div>
-    </article>
 
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--emerald);">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 2l3 7h7l-5.5 4.2 2 7L12 16l-6.5 4.2 2-7L2 9h7z"/></svg>
-          </div>
-          <div>
-            <h2>Control Rápido y Multimedia</h2>
-            <p class="card-sub">Atajos útiles de Windows, reproducción y portapapeles</p>
-          </div>
+      <!-- ESCENA 2: VOLUMEN, BRILLO Y PANTALLA -->
+      <div id="ctrlScene_volbright" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>🔊 Volumen, Brillo y Pantalla PC</h3>
+        </div>
+        <div class="section-label" style="margin-top:0;">Volumen del sistema</div>
+        <div class="row" style="margin-bottom:8px;">
+          <input type="range" id="volRange" min="0" max="100" value="60" style="flex:1;" oninput="onVolSlider(this.value)" onchange="sendVolLevel(this.value)">
+          <span id="volValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">60%</span>
+          <button class="btn btn-soft btn-sm" type="button" onclick="sendVol('mute')">Silenciar</button>
+        </div>
+        <div class="section-label">Brillo de pantalla (en vivo)</div>
+        <div class="row" style="margin-bottom:10px;">
+          <input type="range" id="brightRange" min="10" max="100" value="70" style="flex:1;" oninput="onBrightSlider(this.value)" onchange="sendBrightness(this.value)">
+          <span id="brightValLbl" style="font-size:0.82rem; font-weight:700; min-width:38px; text-align:right;">70%</span>
+        </div>
+        <div class="section-label">Monitor físico</div>
+        <div class="row row-stretch" style="margin-bottom:10px;">
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="setMonitorPower(false)">Apagar pantalla PC</button>
+          <button class="btn btn-emerald btn-sm" type="button" onclick="setMonitorPower(true)">Encender pantalla PC</button>
+        </div>
+        <div class="section-label">🎨 Efectos visuales de pantalla</div>
+        <div class="power-grid">
+          <button class="btn btn-amber btn-sm" type="button" onclick="setScreenFx('warm', 0)">🌙 Modo lectura cálido</button>
+          <button class="btn btn-danger btn-sm" type="button" onclick="setScreenFx('invert', 15)">Invertir colores (15s)</button>
+          <button class="btn btn-primary btn-sm" type="button" onclick="setScreenFx('disco', 10)">🪩 Modo Disco (10s)</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="setScreenFx('normal', 0)">Restaurar colores</button>
         </div>
       </div>
-      <div class="section-label" style="margin-top:0;">Multimedia</div>
-      <div class="row row-stretch" style="margin-bottom:10px;">
-        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('media_prev')">⏮ Anterior</button>
-        <button class="btn btn-primary btn-sm" type="button" onclick="quickCtrl('media_play_pause')">⏯ Play / Pausa</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('media_next')">Siguiente ⏭</button>
-      </div>
-      <div class="section-label">Acciones de Windows</div>
-      <div class="power-grid" style="margin-bottom:10px;">
-        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('show_desktop')">Mostrar escritorio</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('task_manager')">Admin. de tareas</button>
-        <button class="btn btn-emerald btn-sm" type="button" onclick="quickCtrl('memreduct')">Liberar RAM (MemReduct)</button>
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="if(confirm('¿Cerrar la ventana activa (Alt+F4) en la PC?')) quickCtrl('close_window')">Cerrar ventana (Alt+F4)</button>
-      </div>
-      <div class="section-label">Enviar texto al portapapeles de la PC</div>
-      <div class="row">
-        <input class="input" type="text" id="clipInp" style="flex:1;" placeholder="Texto o link para copiar en la PC..." onkeydown="if(event.key==='Enter'){sendClipboard();}">
-        <button class="btn btn-emerald btn-sm" type="button" onclick="sendClipboard()">Copiar en PC</button>
-      </div>
-    </article>
 
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--primary);">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
-          </div>
-          <div>
-            <h2>Programas instalados en la PC</h2>
-            <p class="card-sub">Toca cualquier icono para abrir el programa en la PC</p>
-          </div>
+      <!-- ESCENA 3: HERRAMIENTAS Y BROMAS -->
+      <div id="ctrlScene_quick" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>🛠 Control Rápido, Herramientas y Bromas</h3>
         </div>
-        <button class="btn btn-primary btn-sm" type="button" onclick="loadPcApps()">Cargar apps</button>
-      </div>
-      <input class="input" type="text" id="appsSearchInp" placeholder="Filtrar programas..." oninput="renderPcApps()" style="margin-bottom:10px;">
-      <div id="pcAppsGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(92px, 1fr)); gap:8px; max-height:300px; overflow-y:auto;">
-        <div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Pulsa "Cargar apps" para listar los programas de la PC con sus iconos.</div></div>
-      </div>
-    </article>
-
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--primary);">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-          </div>
-          <div>
-            <h2>Foto o Video en pantalla</h2>
-            <p class="card-sub">Busca en internet, elige varias de galería o toma fotos/videos en cola</p>
-          </div>
+        <div class="section-label" style="margin-top:0;">Multimedia global</div>
+        <div class="row row-stretch" style="margin-bottom:10px;">
+          <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('media_prev')">⏮ Anterior</button>
+          <button class="btn btn-primary btn-sm" type="button" onclick="quickCtrl('media_play_pause')">⏯ Play / Pausa</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('media_next')">Siguiente ⏭</button>
         </div>
-      </div>
-      <div class="seg" style="width:100%; margin-bottom:8px;">
-        <button type="button" id="mSearchImgBtn" class="active" style="flex:1;" onclick="setMediaSearchKind('image')">🖼 Buscar Fotos</button>
-        <button type="button" id="mSearchVidBtn" style="flex:1;" onclick="setMediaSearchKind('video')">🎬 Buscar Videos</button>
-      </div>
-      <div class="row" style="margin-bottom:8px;">
-        <input class="input" type="text" id="mediaSearchInp" style="flex:1;" placeholder="Busca con lenguaje natural (ej: gatos graciosos, atardecer)..." onkeydown="if(event.key==='Enter'){searchOnlineMedia();}">
-        <button class="btn btn-primary btn-sm" type="button" onclick="searchOnlineMedia()">Buscar</button>
-      </div>
-      <div id="mediaSearchGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(90px, 1fr)); gap:6px; max-height:190px; overflow-y:auto; margin-bottom:8px;"></div>
-
-      <div class="row">
-        <input class="input" type="text" id="mediaUrlInp" style="flex:1;" placeholder="https://... (pegar enlace directo)" onkeydown="if(event.key==='Enter'){showMedia();}">
-        <button class="btn btn-primary btn-sm" type="button" onclick="showMedia()">Mostrar URL</button>
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="hideMedia()">Cerrar en PC</button>
-      </div>
-      <div class="row" style="margin-top:8px;">
-        <input type="file" id="mediaFileInp" accept="image/*,video/*" multiple style="display:none;" onchange="uploadMediaFile(this)">
-        <input type="file" id="mediaCapInp" accept="image/*,video/*" capture="environment" style="display:none;" onchange="uploadMediaFile(this)">
-        <button class="btn btn-emerald" style="flex:1;" type="button" onclick="document.getElementById('mediaFileInp').click()">Galería (varias)</button>
-        <button class="btn btn-amber" style="flex:1;" type="button" onclick="document.getElementById('mediaCapInp').click()">Tomar foto / video</button>
-      </div>
-
-      <div id="mediaQueueWrap" class="editor-wrap" style="margin-top:10px;">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <strong style="font-size:0.84rem;">Cola para mostrar (<span id="mqCountLbl">0</span>)</strong>
-          <button class="btn btn-outline-danger btn-sm" type="button" onclick="clearMediaQueue()">Vaciar cola</button>
+        <div class="section-label">Acciones útiles de Windows</div>
+        <div class="power-grid" style="margin-bottom:10px;">
+          <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('show_desktop')">Mostrar escritorio</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="quickCtrl('task_manager')">Admin. de tareas</button>
+          <button class="btn btn-emerald btn-sm" type="button" onclick="quickCtrl('memreduct')">Liberar RAM</button>
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="if(confirm('¿Cerrar ventana activa (Alt+F4)?')) quickCtrl('close_window')">Cerrar (Alt+F4)</button>
         </div>
-        <div id="mediaQueueList" style="display:flex; flex-direction:column; gap:5px; max-height:150px; overflow-y:auto; margin-bottom:8px;"></div>
+        <div class="section-label">Portapapeles bidireccional</div>
         <div class="row" style="margin-bottom:6px;">
-          <select id="mqModeSel" class="input" style="flex:1.2;">
-            <option value="desktop_widget">Widget en escritorio (debajo)</option>
-            <option value="fullscreen_timed">Pantalla completa destacada</option>
-          </select>
-          <input type="number" id="mqSecInp" class="input" style="flex:0.6; min-width:85px;" min="1" max="300" value="5" title="Segundos por foto">
+          <input class="input" type="text" id="clipInp" style="flex:1;" placeholder="Texto o link para copiar en la PC..." onkeydown="if(event.key==='Enter'){sendClipboard();}">
+          <button class="btn btn-emerald btn-sm" type="button" onclick="sendClipboard()">Copiar en PC</button>
         </div>
-        <div class="toggle-tile" style="margin-bottom:8px; padding:8px 10px;">
-          <div class="toggle-info"><strong>🔁 Repetir cola en bucle</strong><span>Si está desactivado dará una sola vuelta y cerrará</span></div>
-          <input type="checkbox" id="mqLoopChk" style="width:20px; height:20px;">
+        <div class="row" style="margin-bottom:10px;">
+          <button class="btn btn-soft btn-sm" type="button" onclick="readPcClipboard()">📋 Leer portapapeles PC</button>
+          <span id="pcClipResult" style="font-size:0.75rem; color:var(--muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Sin leer aún</span>
         </div>
-        <button class="btn btn-primary btn-block" type="button" onclick="sendMediaQueueToPc()">▶ Enviar cola y mostrar en PC</button>
+        <div class="section-label">🗣 Voz TTS / Escritura Fantasma / Alerta Falsa</div>
+        <div class="row" style="margin-bottom:6px;">
+          <input class="input" type="text" id="ttsOrGhostInp" style="flex:1;" placeholder="Frase para hablar en voz alta, escribir o error falso...">
+          <button class="btn btn-primary btn-sm" type="button" onclick="speakTts()">🗣 Hablar</button>
+          <button class="btn btn-amber btn-sm" type="button" onclick="sendGhostType()">👻 Escribir</button>
+        </div>
+        <div class="power-grid" style="margin-bottom:6px;">
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="sendFakeError()">⚠ Error Windows falso</button>
+          <button class="btn btn-amber btn-sm" type="button" onclick="triggerMinimizeLoop(15)">📉 Minimizar todo (15s)</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="triggerCapsParty(12)">🔠 Fiesta CapsLock (12s)</button>
+          <button class="btn btn-danger btn-sm" type="button" onclick="playAnnoySound('siren')">🚨 Sirena / Pitidos</button>
+        </div>
       </div>
 
-      <div id="photoEditorWrap" class="editor-wrap">
-        <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <div class="seg">
-            <button type="button" id="toolDrawBtn" class="active" onclick="setEditorTool('draw')">Lápiz</button>
-            <button type="button" id="toolEraseBtn" onclick="setEditorTool('erase')">Borrador</button>
-            <button type="button" id="toolCropBtn" onclick="setEditorTool('crop')">Recortar</button>
+      <!-- ESCENA 4: PROGRAMAS Y PROCESOS -->
+      <div id="ctrlScene_apps" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>📦 Programas y Procesos en PC</h3>
+        </div>
+        <div class="row row-stretch" style="margin-bottom:8px;">
+          <button class="btn btn-primary btn-sm" type="button" onclick="loadPcApps()">Cargar apps instaladas</button>
+          <button class="btn btn-amber btn-sm" type="button" onclick="loadRunningApps()">👁 Ver abiertas ahora</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="unblockAllApps()">🔓 Desbloquear apps</button>
+        </div>
+        <div id="runningAppsWrap" style="display:none; margin-bottom:10px; padding:8px; border:1px solid var(--border); border-radius:10px; background:var(--surface-soft);">
+          <div class="section-label" style="margin-top:0;">Ventanas abiertas ahora (Cerrar o Bloquear 60s)</div>
+          <div id="runningAppsList" style="display:flex; flex-direction:column; gap:5px; max-height:170px; overflow-y:auto;"></div>
+        </div>
+        <input class="input" type="text" id="appsSearchInp" placeholder="Filtrar programas instalados..." oninput="renderPcApps()" style="margin-bottom:10px;">
+        <div id="pcAppsGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(92px, 1fr)); gap:8px; max-height:300px; overflow-y:auto;">
+          <div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Pulsa "Cargar apps instaladas" para listar los programas de la PC con sus iconos.</div></div>
+        </div>
+      </div>
+
+      <!-- ESCENA 5: FOTO O VIDEO EN PANTALLA -->
+      <div id="ctrlScene_media" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>🖼 Foto o Video en pantalla</h3>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <button class="btn btn-primary btn-block" type="button" onclick="openMediaSearchScene('main')">🔍 Buscar Fotos o Videos en Internet (Pantalla completa)</button>
+        </div>
+        <div class="row">
+          <input class="input" type="text" id="mediaUrlInp" style="flex:1;" placeholder="https://... (pegar enlace directo o de Drive)" onkeydown="if(event.key==='Enter'){showMedia();}">
+          <button class="btn btn-primary btn-sm" type="button" onclick="showMedia()">Mostrar</button>
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="hideMedia()">Cerrar PC</button>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <input type="file" id="mediaFileInp" accept="image/*,video/*" multiple style="display:none;" onchange="uploadMediaFile(this)">
+          <input type="file" id="mediaCapInp" accept="image/*,video/*" capture="environment" style="display:none;" onchange="uploadMediaFile(this)">
+          <button class="btn btn-emerald" style="flex:1;" type="button" onclick="mediaTargetContext='main';document.getElementById('mediaFileInp').click()">Galería (varias)</button>
+          <button class="btn btn-amber" style="flex:1;" type="button" onclick="mediaTargetContext='main';document.getElementById('mediaCapInp').click()">Tomar foto / video</button>
+        </div>
+
+        <div id="mediaQueueWrap" class="editor-wrap" style="margin-top:10px;">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <strong style="font-size:0.84rem;">Cola para mostrar (<span id="mqCountLbl">0</span>)</strong>
+            <button class="btn btn-outline-danger btn-sm" type="button" onclick="clearMediaQueue()">Vaciar cola</button>
           </div>
-          <button type="button" class="btn btn-soft btn-sm" onclick="undoCanvasDraw()">↶ Deshacer</button>
+          <div id="mediaQueueList" style="display:flex; flex-direction:column; gap:5px; max-height:150px; overflow-y:auto; margin-bottom:8px;"></div>
+          <div class="row" style="margin-bottom:6px;">
+            <select id="mqModeSel" class="input" style="flex:1.2;">
+              <option value="desktop_widget">Widget en escritorio (debajo)</option>
+              <option value="fullscreen_timed">Pantalla completa destacada</option>
+            </select>
+            <input type="number" id="mqSecInp" class="input" style="flex:0.6; min-width:85px;" min="1" max="300" value="5" title="Segundos por foto">
+          </div>
+          <div class="toggle-tile" style="margin-bottom:8px; padding:8px 10px;">
+            <div class="toggle-info"><strong>🔁 Repetir cola en bucle</strong><span>Si está desactivado dará una sola vuelta y cerrará</span></div>
+            <input type="checkbox" id="mqLoopChk" style="width:20px; height:20px;">
+          </div>
+          <button class="btn btn-primary btn-block" style="margin-bottom:6px;" type="button" onclick="sendMediaQueueToPc()">▶ Enviar cola y mostrar en PC</button>
+          <div class="power-grid">
+            <button class="btn btn-emerald btn-sm" type="button" onclick="saveFirstMediaToDrive()">☁️ Guardar 1º en Drive</button>
+            <button class="btn btn-soft btn-sm" type="button" onclick="setFirstMediaAsWallpaper()">🖼 Fondo de pantalla</button>
+            <button class="btn btn-danger btn-sm" type="button" onclick="triggerFlashScare()">⚡ Sustazo flash (2s)</button>
+            <button class="btn btn-soft btn-sm" type="button" onclick="cmd({type:'restore_wallpaper'});showToast('Fondo restaurado')">Restaurar fondo</button>
+          </div>
         </div>
-        <div class="row" style="gap:5px; margin-bottom:8px;">
-          <button type="button" class="color-dot active" style="background:#EF4444;" onclick="setBrushColor('#EF4444', this)"></button>
-          <button type="button" class="color-dot" style="background:#2563EB;" onclick="setBrushColor('#2563EB', this)"></button>
-          <button type="button" class="color-dot" style="background:#10B981;" onclick="setBrushColor('#10B981', this)"></button>
-          <button type="button" class="color-dot" style="background:#F59E0B;" onclick="setBrushColor('#F59E0B', this)"></button>
-          <button type="button" class="color-dot" style="background:#FFFFFF;" onclick="setBrushColor('#FFFFFF', this)"></button>
-          <button type="button" class="color-dot" style="background:#111827;" onclick="setBrushColor('#111827', this)"></button>
-          <label style="font-size:0.76rem; color:var(--ink-2); font-weight:600; margin-left:auto;">Grosor:
-            <input type="range" id="brushSizeInp" min="2" max="26" value="6" style="width:65px; vertical-align:middle;">
-          </label>
+
+        <div id="photoEditorWrap" class="editor-wrap">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <div class="seg">
+              <button type="button" id="toolDrawBtn" class="active" onclick="setEditorTool('draw')">Lápiz</button>
+              <button type="button" id="toolEraseBtn" onclick="setEditorTool('erase')">Borrador</button>
+              <button type="button" id="toolCropBtn" onclick="setEditorTool('crop')">Recortar</button>
+            </div>
+            <button type="button" class="btn btn-soft btn-sm" onclick="undoCanvasDraw()">↶ Deshacer</button>
+          </div>
+          <div class="row" style="gap:5px; margin-bottom:8px;">
+            <button type="button" class="color-dot active" style="background:#EF4444;" onclick="setBrushColor('#EF4444', this)"></button>
+            <button type="button" class="color-dot" style="background:#2563EB;" onclick="setBrushColor('#2563EB', this)"></button>
+            <button type="button" class="color-dot" style="background:#10B981;" onclick="setBrushColor('#10B981', this)"></button>
+            <button type="button" class="color-dot" style="background:#F59E0B;" onclick="setBrushColor('#F59E0B', this)"></button>
+            <button type="button" class="color-dot" style="background:#FFFFFF;" onclick="setBrushColor('#FFFFFF', this)"></button>
+            <button type="button" class="color-dot" style="background:#111827;" onclick="setBrushColor('#111827', this)"></button>
+            <label style="font-size:0.76rem; color:var(--ink-2); font-weight:600; margin-left:auto;">Grosor:
+              <input type="range" id="brushSizeInp" min="2" max="26" value="6" style="width:65px; vertical-align:middle;">
+            </label>
+          </div>
+          <canvas id="photoCanvas" width="640" height="360"></canvas>
+          <div class="row" style="margin-top:8px;">
+            <button class="btn btn-amber btn-sm" type="button" id="applyCropBtn" style="display:none;" onclick="applyCanvasCrop()">Aplicar recorte</button>
+            <button class="btn btn-soft btn-sm" type="button" onclick="resetEditorImage()">Restaurar original</button>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <select id="widgetModeSel" class="input" style="flex:1.3;">
+              <option value="desktop_widget">Widget en escritorio (debajo de ventanas)</option>
+              <option value="fullscreen_timed">Pantalla completa destacada</option>
+            </select>
+            <input type="number" id="widgetDurationInp" class="input" style="flex:0.7; min-width:95px;" min="0" max="3600" value="0" placeholder="Seg (0=fijo)" title="0 = hasta cerrar desde emisor">
+          </div>
+          <div style="font-size:0.73rem; color:var(--muted); margin-top:4px;">Segundos: <b>0</b> = queda visible hasta que pulses "Cerrar en PC".</div>
+          <div class="row" style="margin-top:8px;">
+            <button class="btn btn-primary" style="flex:1;" type="button" onclick="sendEditedPhoto()">Enviar foto a la PC</button>
+            <button class="btn btn-soft" type="button" onclick="closePhotoEditor()">Cancelar</button>
+          </div>
         </div>
-        <canvas id="photoCanvas" width="640" height="360"></canvas>
-        <div class="row" style="margin-top:8px;">
-          <button class="btn btn-amber btn-sm" type="button" id="applyCropBtn" style="display:none;" onclick="applyCanvasCrop()">Aplicar recorte</button>
-          <button class="btn btn-soft btn-sm" type="button" onclick="resetEditorImage()">Restaurar original</button>
-        </div>
-        <div class="row" style="margin-top:8px;">
-          <select id="widgetModeSel" class="input" style="flex:1.3;">
+
+        <div id="videoConfigWrap" class="editor-wrap">
+          <div style="font-size:0.84rem; font-weight:700; margin-bottom:6px;" id="videoFileLabel">Video seleccionado</div>
+          <div class="row">
+            <label style="flex:1; font-size:0.76rem; font-weight:600;">Iniciar en segundo:
+              <input type="number" id="vidStartInp" class="input" min="0" value="0">
+            </label>
+            <label style="flex:1; font-size:0.76rem; font-weight:600;">Duración (0=todo):
+              <input type="number" id="vidDurInp" class="input" min="0" value="0">
+            </label>
+          </div>
+          <select id="vidModeSel" class="input" style="margin-top:8px;">
             <option value="desktop_widget">Widget en escritorio (debajo de ventanas)</option>
             <option value="fullscreen_timed">Pantalla completa destacada</option>
           </select>
-          <input type="number" id="widgetDurationInp" class="input" style="flex:0.7; min-width:95px;" min="0" max="3600" value="0" placeholder="Seg (0=fijo)" title="0 = hasta cerrar desde emisor">
-        </div>
-        <div style="font-size:0.73rem; color:var(--muted); margin-top:4px;">Segundos: <b>0</b> = queda visible hasta que pulses "Cerrar en PC" (o escribe ej. <b>10</b> para 10 s).</div>
-        <div class="row" style="margin-top:8px;">
-          <button class="btn btn-primary" style="flex:1;" type="button" onclick="sendEditedPhoto()">Enviar foto a la PC</button>
-          <button class="btn btn-soft" type="button" onclick="closePhotoEditor()">Cancelar</button>
+          <div class="row" style="margin-top:8px;">
+            <button class="btn btn-primary" style="flex:1;" type="button" onclick="sendSelectedVideo()">Enviar video a la PC</button>
+            <button class="btn btn-soft" type="button" onclick="closeVideoConfig()">Cancelar</button>
+          </div>
         </div>
       </div>
 
-      <div id="videoConfigWrap" class="editor-wrap">
-        <div style="font-size:0.84rem; font-weight:700; margin-bottom:6px;" id="videoFileLabel">Video seleccionado</div>
+      <!-- ESCENA 6: TEXTO FLOTANTE Y DVD -->
+      <div id="ctrlScene_text" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>💬 Texto flotante, DVD y Regresiva</h3>
+        </div>
+        <input class="input" type="text" id="floatTextInp" placeholder="Texto principal (o varios frames separados por | como GIF)..." onkeydown="if(event.key==='Enter'){sendFloatingText('box');}">
+        <textarea class="input" id="floatTextFrames" rows="2" style="margin-top:6px; resize:vertical;" placeholder="Opcional: múltiples frases tipo GIF (una por línea o separadas por |)"></textarea>
+        <div class="row" style="margin-top:8px;">
+          <label style="flex:0.7; min-width:85px; font-size:0.72rem; font-weight:600; color:var(--muted);">Duración (0=fijo):
+            <input type="number" id="floatTextDur" class="input" min="0" value="0" placeholder="0">
+          </label>
+          <label style="flex:0.7; min-width:85px; font-size:0.72rem; font-weight:600; color:var(--muted);">Cuenta regresiva (s):
+            <input type="number" id="floatTextCd" class="input" min="0" value="0" placeholder="0">
+          </label>
+          <label style="flex:0.6; min-width:75px; font-size:0.72rem; font-weight:600; color:var(--muted);">ms/frame:
+            <input type="number" id="floatTextFrameMs" class="input" min="150" max="6000" step="100" value="800">
+          </label>
+          <label style="flex:0.6; min-width:75px; font-size:0.72rem; font-weight:600; color:var(--muted);">Cantidad:
+            <input type="number" id="floatTextCount" class="input" min="1" max="100" value="1">
+          </label>
+        </div>
+        <div class="toggle-tile" style="margin-top:8px; margin-bottom:0; padding:9px 12px;">
+          <div class="toggle-info"><strong>Duplicación (1 → 2 → 4...)</strong><span>Al cerrar cada ventana o tocar DVD se duplican hasta el límite de ⚙</span></div>
+          <input type="checkbox" id="floatTextDupChk" style="width:20px; height:20px;">
+        </div>
+        <div class="toggle-tile" style="margin-top:6px; margin-bottom:0; padding:9px 12px;">
+          <div class="toggle-info"><strong>🏃 Modo evasivo (huye del cursor)</strong><span>La ventana o DVD salta a otro lugar si intenta cerrarlo</span></div>
+          <input type="checkbox" id="floatTextEvasiveChk" style="width:20px; height:20px;">
+        </div>
+        <div style="margin-top:8px; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--surface-soft);">
+          <div class="section-label" style="margin-top:0; margin-bottom:6px;">Acción al llegar la cuenta regresiva a 0</div>
+          <select id="floatTextOnZeroSel" class="input" onchange="updateZeroActionFields()">
+            <option value="none">Ninguna (quedarse en 00:00)</option>
+            <option value="close">Cerrar el texto / DVD</option>
+            <option value="game">🧩 Lanzar un juego didáctico</option>
+            <option value="music">🎵 Reproducir una canción en la PC</option>
+            <option value="media_queue">🖼 Mostrar foto / video en pantalla</option>
+            <option value="audio_note">🔊 Reproducir última nota de audio</option>
+            <option value="open_url">🌐 Abrir un enlace en la PC</option>
+            <option value="lock_pc">🔒 Bloquear la PC</option>
+            <option value="sleep">💤 Suspender la PC</option>
+            <option value="restart">🔄 Reiniciar la PC</option>
+            <option value="shutdown">⏻ Apagar la PC</option>
+          </select>
+          <div id="zeroGameWrap" style="display:none; margin-top:6px;">
+            <select id="floatTextZeroGameSel" class="input">
+              <option value="random">🎲 Juego aleatorio (14)</option>
+              <option value="wordle_word">🟩 Wordle Palabras</option>
+              <option value="wordle_date">📅 Wordle Fechas</option>
+              <option value="intruder">🕵 El Intruso Difícil</option>
+              <option value="stroop">🎨 Trampa de Colores</option>
+              <option value="simon">🟦 Simón 4×4</option>
+              <option value="caesar">🔐 Código César</option>
+              <option value="visual_algebra">⚡ Álgebra de Símbolos</option>
+              <option value="typing_rush">⌨ Mecanografía</option>
+              <option value="math">Matemáticas</option>
+              <option value="sequence">Secuencia Lógica</option>
+              <option value="word">Ordenar Palabra</option>
+              <option value="memory">Memoria Visual</option>
+              <option value="riddle">Acertijo</option>
+              <option value="chain">Cálculo 3 Pasos</option>
+            </select>
+          </div>
+          <div id="zeroMusicWrap" style="display:none; margin-top:6px;">
+            <input class="input" type="text" id="floatTextZeroMusicInp" placeholder="Nombre de la canción o artista a reproducir...">
+          </div>
+          <div id="zeroMediaWrap" style="display:none; margin-top:6px;">
+            <select id="floatTextZeroMediaMode" class="input" style="margin-bottom:6px;">
+              <option value="fullscreen_timed">Pantalla completa</option>
+              <option value="desktop_widget">Widget en escritorio</option>
+            </select>
+            <div class="power-grid" style="margin-bottom:6px;">
+              <button class="btn btn-primary btn-sm" type="button" onclick="openMediaSearchScene('zero')">🔍 Buscar Internet</button>
+              <button class="btn btn-emerald btn-sm" type="button" onclick="mediaTargetContext='zero';document.getElementById('mediaFileInp').click()">🖼 Galería</button>
+              <button class="btn btn-amber btn-sm" type="button" onclick="mediaTargetContext='zero';document.getElementById('mediaCapInp').click()">📷 Cámara / Grabar</button>
+              <button class="btn btn-soft btn-sm" type="button" onclick="openControlScene('drive');loadDriveLibrary();">☁️ De Drive</button>
+            </div>
+            <div id="zeroMediaSelectedList" style="font-size:0.74rem; color:var(--muted); margin-bottom:6px;">Ninguna foto/video elegido (usará cola actual si tiene).</div>
+            <input class="input" type="text" id="floatTextZeroMediaUrl" placeholder="O pega una URL directa opcional...">
+          </div>
+          <div id="zeroUrlWrap" style="display:none; margin-top:6px;">
+            <input class="input" type="text" id="floatTextZeroUrlInp" placeholder="https://...">
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('box')">Ventana pequeña</button>
+          <button class="btn btn-amber btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('dvd')">Rebotar (DVD)</button>
+        </div>
+        <button class="btn btn-outline-danger btn-sm btn-block" style="margin-top:8px;" type="button" onclick="hideFloatingText()">Cerrar texto en PC</button>
+      </div>
+
+      <!-- ESCENA 7: MÚSICA Y PLAYLIST -->
+      <div id="ctrlScene_music" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>🎵 Música y Playlist en PC (Comando instantáneo)</h3>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input class="input" type="text" id="musicSearchInp" style="flex:1;" placeholder="Buscar canción completa, artista..." onkeydown="if(event.key==='Enter'){searchMusic();}">
+          <button class="btn btn-primary btn-sm" type="button" onclick="searchMusic()">Buscar</button>
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopPcMusic()">Detener</button>
+        </div>
+        <div class="row row-stretch" style="margin-bottom:8px;">
+          <button class="btn btn-soft btn-sm" type="button" onclick="prevPcMusic()">⏮ Ant</button>
+          <button id="musicRepeatBtn" class="btn btn-soft btn-sm" type="button" onclick="cycleMusicRepeat()">🔁 Repetir: OFF</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="pausePcMusic()">⏹ Pausar</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="nextPcMusic()">⏭ Sig</button>
+        </div>
+        <div class="row" style="margin-bottom:8px; align-items:center;">
+          <label style="font-size:0.74rem; font-weight:600; color:var(--muted); white-space:nowrap;">Iniciar (seg):</label>
+          <input type="number" id="musicStartSecInp" class="input" min="0" value="0" style="width:70px;" placeholder="0">
+          <input type="range" id="musicSeekRange" min="0" max="300" step="1" value="0" style="flex:1;" oninput="onMusicSeekSlide(this.value)" onchange="seekPcMusic(this.value)">
+          <span id="musicSeekLbl" style="font-size:0.74rem; font-weight:700; min-width:42px; text-align:right;">0:00</span>
+        </div>
+        <div class="toggle-tile" style="margin-bottom:6px; padding:8px 10px;">
+          <div class="toggle-info"><strong>Guardar música en caché oculta PC</strong><span>Descarga copia local permanente al sonar</span></div>
+          <input type="checkbox" id="keepMusicCacheChk" style="width:20px; height:20px;">
+        </div>
+        <div class="toggle-tile" style="margin-bottom:8px; padding:8px 10px;">
+          <div class="toggle-info"><strong>🔊 Subir volumen PC al máximo al sonar</strong><span>Aplica boost automático al enviar la canción</span></div>
+          <input type="checkbox" id="musicMaxVolChk" style="width:20px; height:20px;">
+        </div>
+        <audio id="phoneMusicPreview" controls style="width:100%; margin-bottom:8px; display:none;"></audio>
+        <div id="musicResultsBox" style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto; margin-bottom:8px;"></div>
+        <div class="section-label">Playlist (<span id="plCountLbl">0</span>)</div>
+        <div id="musicPlaylistBox" style="display:flex; flex-direction:column; gap:5px; max-height:130px; overflow-y:auto; margin-bottom:6px;"></div>
+        <button class="btn btn-emerald btn-sm btn-block" type="button" onclick="playMusicPlaylist()">Reproducir Playlist en PC</button>
+      </div>
+
+      <!-- ESCENA 8: AUDIO, VOZ IA Y CÁMARA -->
+      <div id="ctrlScene_audio" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>🎙 Audio, Voz IA y Cámara → PC</h3>
+        </div>
+        <div class="section-label" style="margin-top:0;">Amplificador general de volumen PC y audio (hasta x10)</div>
+        <div class="row" style="margin-bottom:10px;">
+          <input type="range" id="audioGainRange" min="100" max="1000" step="50" value="100" style="flex:1;" oninput="setAudioGain(this.value, true)">
+          <span id="audioGainLbl" style="font-size:0.82rem; font-weight:700; min-width:86px; text-align:right;">100% (1.0x)</span>
+        </div>
+        <canvas id="audioWaveCanvas" width="320" height="44" style="width:100%; height:44px; border-radius:9px; background:#0F172A; display:block; margin-bottom:10px;"></canvas>
+
+        <div class="section-label">Efecto de voz al reproducir nota</div>
+        <select id="audioVoiceFxSel" class="input" style="margin-bottom:8px;">
+          <option value="normal">🎙 Voz normal (calidad original)</option>
+          <option value="chipmunk">🐿 Voz aguda (Ardilla)</option>
+          <option value="monster">👹 Voz grave (Monstruo)</option>
+          <option value="echo">🏔 Con eco de cueva</option>
+        </select>
+
+        <button id="saveAudioDriveAiBtn" class="btn btn-soft btn-sm btn-block" style="margin-bottom:8px;" type="button" onclick="toggleAudioDriveAi()">✨ Guardar próximo audio en Biblioteca Drive con nombre IA: OFF</button>
+
+        <div class="section-label">Nota de audio (LAN y Nube)</div>
         <div class="row">
-          <label style="flex:1; font-size:0.76rem; font-weight:600;">Iniciar en segundo:
-            <input type="number" id="vidStartInp" class="input" min="0" value="0">
-          </label>
-          <label style="flex:1; font-size:0.76rem; font-weight:600;">Duración (0=todo):
-            <input type="number" id="vidDurInp" class="input" min="0" value="0">
-          </label>
+          <button id="recAudioBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="toggleAudioRecord()">Grabar audio</button>
+          <button id="sendRecAudioBtn" class="btn btn-emerald btn-sm" style="flex:1; display:none;" type="button" onclick="sendRecordedAudio()">Enviar a la PC</button>
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopAudioNoteOnPc()">⏹ Detener</button>
         </div>
-        <select id="vidModeSel" class="input" style="margin-top:8px;">
-          <option value="desktop_widget">Widget en escritorio (debajo de ventanas)</option>
-          <option value="fullscreen_timed">Pantalla completa destacada</option>
-        </select>
-        <div class="row" style="margin-top:8px;">
-          <button class="btn btn-primary" style="flex:1;" type="button" onclick="sendSelectedVideo()">Enviar video a la PC</button>
-          <button class="btn btn-soft" type="button" onclick="closeVideoConfig()">Cancelar</button>
+        <div class="toggle-tile" style="margin-top:8px; margin-bottom:0; padding:8px 10px;">
+          <div class="toggle-info"><strong>🔁 Repetir nota de audio en bucle</strong><span>Sigue sonando incluso tras reinicio hasta detenerlo</span></div>
+          <input type="checkbox" id="audioLoopChk" style="width:20px; height:20px;">
         </div>
-      </div>
-    </article>
+        <audio id="audioPreviewPlayer" controls style="width:100%; margin-top:8px; display:none;"></audio>
 
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--amber);">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/></svg>
-          </div>
-          <div>
-            <h2>Texto flotante y estilo DVD</h2>
-            <p class="card-sub">Muestra un mensaje en una ventana pequeña o rebotando por la pantalla</p>
-          </div>
-        </div>
-      </div>
-      <input class="input" type="text" id="floatTextInp" placeholder="Texto principal (o varios frames separados por | como GIF)..." onkeydown="if(event.key==='Enter'){sendFloatingText('box');}">
-      <textarea class="input" id="floatTextFrames" rows="2" style="margin-top:6px; resize:vertical;" placeholder="Opcional: múltiples frases tipo GIF (una por línea o separadas por |)"></textarea>
-      <div class="row" style="margin-top:8px;">
-        <label style="flex:0.7; min-width:85px; font-size:0.72rem; font-weight:600; color:var(--muted);">Duración (0=fijo):
-          <input type="number" id="floatTextDur" class="input" min="0" value="0" placeholder="0">
-        </label>
-        <label style="flex:0.7; min-width:85px; font-size:0.72rem; font-weight:600; color:var(--muted);">Cuenta regresiva (s):
-          <input type="number" id="floatTextCd" class="input" min="0" value="0" placeholder="0">
-        </label>
-        <label style="flex:0.6; min-width:75px; font-size:0.72rem; font-weight:600; color:var(--muted);">ms/frame:
-          <input type="number" id="floatTextFrameMs" class="input" min="150" max="6000" step="100" value="800">
-        </label>
-        <label style="flex:0.6; min-width:75px; font-size:0.72rem; font-weight:600; color:var(--muted);">Cantidad:
-          <input type="number" id="floatTextCount" class="input" min="1" max="100" value="1">
-        </label>
-      </div>
-      <div class="toggle-tile" style="margin-top:8px; margin-bottom:0; padding:9px 12px;">
-        <div class="toggle-info">
-          <strong>Duplicación (1 → 2 → 4...)</strong>
-          <span>Al cerrar cada ventana o tocar DVD se duplican hasta el límite de ⚙</span>
-        </div>
-        <input type="checkbox" id="floatTextDupChk" style="width:20px; height:20px;">
-      </div>
-      <div style="margin-top:8px; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--surface-soft);">
-        <div class="section-label" style="margin-top:0; margin-bottom:6px;">Acción al llegar la cuenta regresiva a 0</div>
-        <select id="floatTextOnZeroSel" class="input" onchange="updateZeroActionFields()">
-          <option value="none">Ninguna (quedarse en 00:00)</option>
-          <option value="close">Cerrar el texto / DVD</option>
-          <option value="game">🧩 Lanzar un juego didáctico</option>
-          <option value="music">🎵 Reproducir una canción en la PC</option>
-          <option value="media_queue">🖼 Mostrar foto / video en pantalla</option>
-          <option value="audio_note">🔊 Reproducir última nota de audio</option>
-          <option value="open_url">🌐 Abrir un enlace en la PC</option>
-          <option value="lock_pc">🔒 Bloquear la PC</option>
-          <option value="sleep">💤 Suspender la PC</option>
-          <option value="restart">🔄 Reiniciar la PC</option>
-          <option value="shutdown">⏻ Apagar la PC</option>
-        </select>
-        <div id="zeroGameWrap" style="display:none; margin-top:6px;">
-          <select id="floatTextZeroGameSel" class="input">
-            <option value="random">🎲 Juego aleatorio</option>
-            <option value="wordle_word">🟩 Wordle Palabras</option>
-            <option value="wordle_date">📅 Wordle Fechas</option>
-            <option value="math">Matemáticas</option>
-            <option value="sequence">Secuencia Lógica</option>
-            <option value="word">Ordenar Palabra</option>
-            <option value="memory">Memoria Visual</option>
-            <option value="intruder">El Intruso</option>
-            <option value="riddle">Acertijo</option>
-            <option value="chain">Cálculo 3 Pasos</option>
+        <div class="section-label">Transmisión en tiempo real hacia la PC</div>
+        <div class="row" style="margin-bottom:6px;">
+          <select id="liveCamModeSel" class="input" style="flex:1;">
+            <option value="desktop_widget">Cámara en widget (esquina)</option>
+            <option value="fullscreen_timed">Cámara en pantalla completa</option>
           </select>
         </div>
-        <div id="zeroMusicWrap" style="display:none; margin-top:6px;">
-          <input class="input" type="text" id="floatTextZeroMusicInp" placeholder="Nombre de la canción o artista a reproducir...">
+        <div class="row row-stretch">
+          <button id="phoneCamBtn" class="btn btn-amber btn-sm" type="button" onclick="togglePhoneCamLive()">Cámara en vivo (LAN): OFF</button>
+          <button id="flipCamBtn" class="btn btn-soft btn-sm" type="button" onclick="flipPhoneCam()">Cambiar cámara</button>
+          <button id="phoneMicBtn" class="btn btn-soft btn-sm" type="button" onclick="togglePhoneAudioLive()">Audio en vivo: OFF</button>
         </div>
-        <div id="zeroMediaWrap" style="display:none; margin-top:6px;">
-          <select id="floatTextZeroMediaMode" class="input" style="margin-bottom:6px;">
-            <option value="fullscreen_timed">Pantalla completa</option>
-            <option value="desktop_widget">Widget en escritorio</option>
-          </select>
-          <input class="input" type="text" id="floatTextZeroMediaUrl" placeholder="URL directa (o déjalo vacío para usar tu cola actual de fotos/videos)">
-        </div>
-        <div id="zeroUrlWrap" style="display:none; margin-top:6px;">
-          <input class="input" type="text" id="floatTextZeroUrlInp" placeholder="https://...">
-        </div>
-      </div>
-      <div class="row" style="margin-top:8px;">
-        <button class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('box')">Ventana pequeña</button>
-        <button class="btn btn-amber btn-sm" style="flex:1;" type="button" onclick="sendFloatingText('dvd')">Rebotar (DVD)</button>
-      </div>
-      <button class="btn btn-outline-danger btn-sm btn-block" style="margin-top:8px;" type="button" onclick="hideFloatingText()">Cerrar texto en PC</button>
-    </article>
-
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--primary);">🎵</div>
-          <div>
-            <h2>Música y Playlist en la PC</h2>
-            <p class="card-sub">Busca canciones, escúchalas aquí o reprodúcelas ocultas en la PC</p>
-          </div>
-        </div>
-      </div>
-      <div class="row" style="margin-bottom:8px;">
-        <input class="input" type="text" id="musicSearchInp" style="flex:1;" placeholder="Buscar canción, artista o género..." onkeydown="if(event.key==='Enter'){searchMusic();}">
-        <button class="btn btn-primary btn-sm" type="button" onclick="searchMusic()">Buscar</button>
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopPcMusic()">Detener</button>
-      </div>
-      <div class="row row-stretch" style="margin-bottom:8px;">
-        <button class="btn btn-soft btn-sm" type="button" onclick="prevPcMusic()">⏮ Ant</button>
-        <button id="musicRepeatBtn" class="btn btn-soft btn-sm" type="button" onclick="cycleMusicRepeat()">🔁 Repetir: OFF</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="pausePcMusic()">⏹ Pausar</button>
-        <button class="btn btn-soft btn-sm" type="button" onclick="nextPcMusic()">⏭ Sig</button>
-      </div>
-      <div class="row" style="margin-bottom:8px; align-items:center;">
-        <label style="font-size:0.74rem; font-weight:600; color:var(--muted); white-space:nowrap;">Iniciar en (seg):</label>
-        <input type="number" id="musicStartSecInp" class="input" min="0" value="0" style="width:76px;" placeholder="0">
-        <input type="range" id="musicSeekRange" min="0" max="300" step="1" value="0" style="flex:1;" oninput="onMusicSeekSlide(this.value)" onchange="seekPcMusic(this.value)">
-        <span id="musicSeekLbl" style="font-size:0.74rem; font-weight:700; min-width:44px; text-align:right;">0:00</span>
-      </div>
-      <div class="toggle-tile" style="margin-bottom:8px; padding:8px 10px;">
-        <div class="toggle-info"><strong>Guardar música en caché de la PC</strong><span>Descarga completa antes de sonar; conserva copia oculta si se activa</span></div>
-        <input type="checkbox" id="keepMusicCacheChk" style="width:20px; height:20px;">
-      </div>
-      <audio id="phoneMusicPreview" controls style="width:100%; margin-bottom:8px; display:none;"></audio>
-      <div id="musicResultsBox" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto; margin-bottom:8px;"></div>
-      <div class="section-label">Playlist (<span id="plCountLbl">0</span>)</div>
-      <div id="musicPlaylistBox" style="display:flex; flex-direction:column; gap:5px; max-height:130px; overflow-y:auto; margin-bottom:6px;"></div>
-      <button class="btn btn-emerald btn-sm btn-block" type="button" onclick="playMusicPlaylist()">Reproducir Playlist en PC</button>
-    </article>
-
-    <article class="card" data-tab="control">
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <div class="card-icon" style="color: var(--emerald);">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
-          </div>
-          <div>
-            <h2>Audio y Cámara del teléfono → PC</h2>
-            <p class="card-sub">Audio sin filtros en todos los modos · Cámara en vivo solo en LAN Directa</p>
-          </div>
-        </div>
+        <video id="localCamPreview" autoplay muted playsinline style="width:100%; max-height:170px; margin-top:8px; border-radius:10px; background:#0F172A; display:none; object-fit:cover;"></video>
       </div>
 
-      <div class="section-label" style="margin-top:0;">Amplificador general de volumen PC y audio (hasta x10)</div>
-      <div class="row" style="margin-bottom:10px;">
-        <input type="range" id="audioGainRange" min="100" max="1000" step="50" value="100" style="flex:1;" oninput="setAudioGain(this.value, true)">
-        <span id="audioGainLbl" style="font-size:0.82rem; font-weight:700; min-width:86px; text-align:right;">100% (1.0x)</span>
+      <!-- ESCENA 9: BIBLIOTECA GOOGLE DRIVE -->
+      <div id="ctrlScene_drive" class="ctrl-scene">
+        <div class="scene-bar">
+          <button class="btn btn-soft btn-sm" type="button" onclick="resetControlHub()">← Volver</button>
+          <h3>☁️ Biblioteca Google Drive</h3>
+        </div>
+        <div class="row row-stretch" style="margin-bottom:8px;">
+          <button class="btn btn-primary btn-sm" type="button" onclick="loadDriveLibrary()">🔄 Actualizar lista</button>
+          <a id="openDriveFolderBtn" class="btn btn-emerald btn-sm" href="https://drive.google.com/drive/folders/10MfTpojXGcx8KBiU0-VDnOh92mflf64R" target="_blank" style="text-decoration:none;">📂 Abrir Drive</a>
+          <button class="btn btn-amber btn-sm" type="button" onclick="document.getElementById('driveDirectFileInp').click()">⬆ Subir archivo</button>
+        </div>
+        <input type="file" id="driveDirectFileInp" accept="image/*,video/*,audio/*" style="display:none;" onchange="uploadFileDirectlyToDrive(this)">
+        <div class="seg" style="width:100%; margin-bottom:8px;">
+          <button type="button" class="active" id="libFiltAll" style="flex:1;" onclick="setLibFilter('all')">Todos</button>
+          <button type="button" id="libFiltMedia" style="flex:1;" onclick="setLibFilter('media')">Fotos/Vid</button>
+          <button type="button" id="libFiltAudio" style="flex:1;" onclick="setLibFilter('audio')">Audios</button>
+          <button type="button" id="libFiltMusic" style="flex:1;" onclick="setLibFilter('music')">Música</button>
+        </div>
+        <div id="driveLibraryList" style="display:flex; flex-direction:column; gap:6px; max-height:360px; overflow-y:auto;">
+          <div class="kv"><div class="kv-sub">Cargando biblioteca de Google Drive y equipo...</div></div>
+        </div>
       </div>
-      <canvas id="audioWaveCanvas" width="320" height="44" style="width:100%; height:44px; border-radius:9px; background:#0F172A; display:block; margin-bottom:10px;"></canvas>
-
-      <div class="section-label">Nota de audio (calidad original, LAN y Nube)</div>
-      <div class="row">
-        <button id="recAudioBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" onclick="toggleAudioRecord()">Grabar audio</button>
-        <button id="sendRecAudioBtn" class="btn btn-emerald btn-sm" style="flex:1; display:none;" type="button" onclick="sendRecordedAudio()">Enviar a la PC</button>
-        <button class="btn btn-outline-danger btn-sm" type="button" onclick="stopAudioNoteOnPc()">⏹ Detener</button>
-      </div>
-      <div class="toggle-tile" style="margin-top:8px; margin-bottom:0; padding:8px 10px;">
-        <div class="toggle-info"><strong>🔁 Repetir nota de audio en bucle</strong><span>Sigue sonando incluso tras reinicio hasta detenerlo</span></div>
-        <input type="checkbox" id="audioLoopChk" style="width:20px; height:20px;">
-      </div>
-      <audio id="audioPreviewPlayer" controls style="width:100%; margin-top:8px; display:none;"></audio>
-
-      <div class="section-label">Transmisión en tiempo real hacia la PC</div>
-      <div class="row" style="margin-bottom:6px;">
-        <select id="liveCamModeSel" class="input" style="flex:1;">
-          <option value="desktop_widget">Cámara en widget (esquina)</option>
-          <option value="fullscreen_timed">Cámara en pantalla completa</option>
-        </select>
-      </div>
-      <div class="row row-stretch">
-        <button id="phoneCamBtn" class="btn btn-amber btn-sm" type="button" onclick="togglePhoneCamLive()">Cámara en vivo (LAN): OFF</button>
-        <button id="flipCamBtn" class="btn btn-soft btn-sm" type="button" onclick="flipPhoneCam()">Cambiar cámara</button>
-        <button id="phoneMicBtn" class="btn btn-soft btn-sm" type="button" onclick="togglePhoneAudioLive()">Audio en vivo: OFF</button>
-      </div>
-      <video id="localCamPreview" autoplay muted playsinline style="width:100%; max-height:170px; margin-top:8px; border-radius:10px; background:#0F172A; display:none; object-fit:cover;"></video>
     </article>
   </section>
 </main>
@@ -2073,9 +2659,40 @@ UI_HTML = r"""<!DOCTYPE html>
     <div class="section-label">Registro de actividad</div>
     <div class="logs" id="logsBox" style="margin-bottom:10px;">Esperando eventos...</div>
 
+    <div class="section-label">Google Drive (Respaldo & Biblioteca)</div>
+    <div class="kv" style="margin-bottom:8px;">
+      <div class="kv-sub" style="margin-bottom:6px;">Carpeta Drive del proyecto: <a href="https://drive.google.com/drive/folders/11RmFdS0BOj27SouKPjYZd0DkHp6O45G_" target="_blank">EmisorRemoto_V16_Drive</a></div>
+      <input class="input" type="text" id="cfgDriveBridgeInp" placeholder="URL Web App Apps Script (puente_google_drive.gs) opcional">
+      <button class="btn btn-emerald btn-sm btn-block" style="margin-top:6px;" type="button" onclick="saveDriveBridgeCfg()">Guardar puente Google Drive</button>
+    </div>
+
     <div class="row row-stretch" style="margin-top:12px;">
       <button class="btn btn-primary" type="button" onclick="saveSettingsModal()">Guardar ajustes</button>
       <button class="btn btn-soft" type="button" onclick="triggerAlert('Prueba de Emisor Remoto', 'Las notificaciones funcionan correctamente')">Probar alerta</button>
+    </div>
+  </div>
+</div>
+
+<!-- ESCENA PANTALLA COMPLETA BUSCADOR INFINITO FOTOS / VIDEOS -->
+<div id="mediaSearchSceneModal">
+  <div style="padding:10px 14px; background:var(--topbar-bg); border-bottom:1px solid var(--border); display:flex; align-items:center; gap:8px;">
+    <button class="btn btn-soft btn-sm" type="button" onclick="closeMediaSearchScene()">← Volver</button>
+    <input class="input" type="text" id="fsMediaSearchInp" style="flex:1;" placeholder="Busca fotos o videos sin límite..." onkeydown="if(event.key==='Enter'){searchOnlineMediaPage(true);}">
+    <button class="btn btn-primary btn-sm" type="button" onclick="searchOnlineMediaPage(true)">Buscar</button>
+  </div>
+  <div style="padding:8px 14px; display:flex; align-items:center; gap:8px; border-bottom:1px solid var(--border); background:var(--surface);">
+    <div class="seg" style="flex:1;">
+      <button type="button" id="mSearchImgBtn" class="active" style="flex:1;" onclick="setMediaSearchKind('image')">🖼 Fotos (Infinito)</button>
+      <button type="button" id="mSearchVidBtn" style="flex:1;" onclick="setMediaSearchKind('video')">🎬 Videos</button>
+    </div>
+    <button class="btn btn-emerald btn-sm" type="button" onclick="closeMediaSearchScene()">Listo (<span id="fsSelCountLbl">0</span>)</button>
+  </div>
+  <div id="fsMediaScrollWrap" style="flex:1; overflow-y:auto; padding:12px;" onscroll="onMediaSearchScroll(this)">
+    <div id="mediaSearchGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(115px, 1fr)); gap:8px;">
+      <div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Escribe arriba cualquier tema y presiona Buscar para ver cientos de resultados sin límite.</div></div>
+    </div>
+    <div style="padding:14px 0; text-align:center;">
+      <button id="fsLoadMoreBtn" class="btn btn-soft btn-sm" style="display:none;" type="button" onclick="loadMoreOnlineMedia()">Cargar más resultados...</button>
     </div>
   </div>
 </div>
@@ -2335,13 +2952,47 @@ try {
 } catch (e) {}
 
 function startPcGame(gameType) {
-  cmd({ type: 'start_game', game_type: gameType });
+  const pEvery = Math.max(0, parseInt((document.getElementById('gamePunishEveryInp') || {}).value || '0', 10) || 0);
+  const pSec = Math.max(5, Math.min(300, parseInt((document.getElementById('gamePunishSecInp') || {}).value || '30', 10) || 30));
+  const pType = (document.getElementById('gamePunishTypeSel') || {}).value || 'block_app';
+  const pApp = ((document.getElementById('gamePunishAppInp') || {}).value || '').trim();
+  cmd({
+    type: 'start_game',
+    game_type: gameType,
+    punish_every: pEvery,
+    punish_type: pType,
+    punish_sec: pSec,
+    punish_app: pApp
+  });
   showToast('Reto enviado a la PC');
 }
 function stopPcGame() {
   cmd({ type: 'stop_game' });
   showToast('Reto cerrado en la PC');
 }
+
+// Hub & Scene Navigation + Back Button
+let activeControlScene = '';
+function openControlScene(id) {
+  activeControlScene = id || '';
+  const hub = document.getElementById('ctrlHubView');
+  if (hub) hub.style.display = activeControlScene ? 'none' : 'block';
+  document.querySelectorAll('#controlMasterCard .ctrl-scene').forEach(el => {
+    el.style.display = (el.id === 'ctrlScene_' + activeControlScene) ? 'block' : 'none';
+  });
+  window.scrollTo(0, 0);
+}
+window.resetControlHub = function() {
+  openControlScene('');
+};
+window.handleUiBack = function() {
+  const ms = document.getElementById('mediaSearchSceneModal');
+  if (ms && ms.style.display === 'flex') { closeMediaSearchScene(); return true; }
+  const sm = document.getElementById('settingsModal');
+  if (sm && sm.style.display === 'flex') { closeSettingsModal(); return true; }
+  if (activeControlScene) { resetControlHub(); return true; }
+  return false;
+};
 
 let musicResults = [], musicPlaylist = [];
 function fmtDur(sec) {
@@ -2366,20 +3017,12 @@ function seekPcMusic(v) {
 async function searchMusic() {
   const q = (document.getElementById('musicSearchInp').value || '').trim();
   if (!q) { showToast('Escribe una canción o artista'); return; }
-  showToast('Buscando canciones completas en la PC...');
+  showToast('Buscando canciones completas...');
   try {
-    let j = null;
-    if (lanBaseUrl) {
-      const rLan = await fetch(lanBaseUrl + '/api/music_search_pc?q=' + encodeURIComponent(q), { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
-      j = await rLan.json();
-    } else {
-      const devId = document.getElementById('devSel').value;
-      const url = devId
-        ? ('/api/devices/' + encodeURIComponent(devId) + '/music/search?q=' + encodeURIComponent(q))
-        : ('/api/music/search?q=' + encodeURIComponent(q));
-      const r = await fetch(url, { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
-      j = await r.json();
-    }
+    const r = await fetch('/api/music/search?q=' + encodeURIComponent(q), {
+      headers: { 'Authorization': 'Bearer ' + tok.value.trim() }
+    });
+    const j = await r.json();
     musicResults = (j && j.results) || [];
     renderMusicResults();
   } catch (e) {
@@ -2403,9 +3046,26 @@ function renderMusicResults() {
         ${m.source !== 'youtube' && m.url ? `<button class="btn btn-soft btn-sm" type="button" onclick="previewMusic(${i})">▶</button>` : ''}
         <button class="btn btn-primary btn-sm" type="button" onclick="playMusicOnPc(${i})">PC</button>
         <button class="btn btn-emerald btn-sm" type="button" onclick="addToPlaylist(${i})">+</button>
+        <button class="btn btn-soft btn-sm" type="button" onclick="saveMusicToDrive(${i})" title="Guardar en Biblioteca Drive">☁️</button>
       </div>
     </div>
   `).join('');
+}
+async function saveMusicToDrive(i) {
+  const m = musicResults[i];
+  const devId = document.getElementById('devSel').value;
+  if (!m) return;
+  showToast('Guardando "' + m.title + '" en Biblioteca...');
+  try {
+    await fetch('/api/library/upload', {
+      method: 'POST',
+      headers: h(),
+      body: JSON.stringify({ device_id: devId, name: m.title, kind: 'music', mime: 'audio/mp4', url: m.url, query: m.title })
+    });
+    showToast('Canción guardada en Biblioteca');
+  } catch (e) {
+    showToast('Error guardando canción');
+  }
 }
 function previewMusic(i) {
   const m = musicResults[i];
@@ -2438,11 +3098,12 @@ function playMusicOnPc(i) {
   const m = musicResults[i];
   if (!m) return;
   const keepCached = !!(document.getElementById('keepMusicCacheChk') && document.getElementById('keepMusicCacheChk').checked);
+  const forceMaxVol = !!(document.getElementById('musicMaxVolChk') && document.getElementById('musicMaxVolChk').checked);
   const startSec = Math.max(0, parseInt((document.getElementById('musicStartSecInp') || {}).value || '0', 10) || 0);
   const seekRng = document.getElementById('musicSeekRange');
   if (seekRng && m.duration > 10) seekRng.max = String(m.duration);
-  cmd({ type: 'music_play', tracks: [{ url: m.url, title: m.title, duration: m.duration || 0 }], repeat: musicRepeatMode, keep_cached: keepCached, start_sec: startSec });
-  showToast('Reproduciendo en PC desde ' + fmtDur(startSec) + ': ' + m.title);
+  cmd({ type: 'music_play', tracks: [{ url: m.url, title: m.title, duration: m.duration || 0 }], repeat: musicRepeatMode, keep_cached: keepCached, start_sec: startSec, force_max_vol: forceMaxVol });
+  showToast('Comando enviado (' + fmtDur(startSec) + '): ' + m.title);
 }
 function addToPlaylist(i) {
   const m = musicResults[i];
@@ -2463,10 +3124,11 @@ function renderPlaylist() {
 function playMusicPlaylist() {
   if (!musicPlaylist.length) { showToast('Playlist vacía'); return; }
   const keepCached = !!(document.getElementById('keepMusicCacheChk') && document.getElementById('keepMusicCacheChk').checked);
+  const forceMaxVol = !!(document.getElementById('musicMaxVolChk') && document.getElementById('musicMaxVolChk').checked);
   const startSec = Math.max(0, parseInt((document.getElementById('musicStartSecInp') || {}).value || '0', 10) || 0);
   const trks = musicPlaylist.map(m => ({ url: m.url, title: m.title, duration: m.duration || 0 }));
-  cmd({ type: 'music_play', tracks: trks, repeat: musicRepeatMode, keep_cached: keepCached, start_sec: startSec });
-  showToast('Reproduciendo playlist en PC (' + trks.length + ')...');
+  cmd({ type: 'music_play', tracks: trks, repeat: musicRepeatMode, keep_cached: keepCached, start_sec: startSec, force_max_vol: forceMaxVol });
+  showToast('Reproduciendo playlist (' + trks.length + ') en PC...');
 }
 function stopPcMusic() {
   cmd({ type: 'music_stop' });
@@ -2544,7 +3206,22 @@ function openSettingsModal() {
   document.getElementById('keysLockBox').style.display = 'block';
   document.getElementById('keysUnlockedBox').style.display = 'none';
   renderSavedPcsList();
+  fetch('/api/drive/config', { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } })
+    .then(r => r.json()).then(j => {
+      const inp = document.getElementById('cfgDriveBridgeInp');
+      if (inp && j && j.bridge_url !== undefined) inp.value = j.bridge_url || '';
+    }).catch(() => {});
   document.getElementById('settingsModal').style.display = 'flex';
+}
+async function saveDriveBridgeCfg() {
+  const v = ((document.getElementById('cfgDriveBridgeInp') || {}).value || '').trim();
+  try {
+    const r = await fetch('/api/drive/config', {
+      method: 'POST', headers: h(), body: JSON.stringify({ bridge_url: v })
+    });
+    const j = await r.json();
+    if (j && j.ok) showToast('Puente Google Drive guardado');
+  } catch (e) { showToast('Error guardando puente Drive'); }
 }
 
 function closeSettingsModal() {
@@ -2982,12 +3659,34 @@ async function cmd(c) {
     showToast('Selecciona un dispositivo primero');
     return false;
   }
+  let rawCmd = '';
+  try { rawCmd = JSON.stringify(c); } catch (_) { rawCmd = ''; }
+  if (rawCmd && rawCmd.length < 24000) {
+    if (lanWs && lanWs.readyState === 1) {
+      try { lanWs.send(rawCmd); return true; } catch (e) {}
+    }
+    if (lanBaseUrl) {
+      try {
+        const lr = await fetch(lanBaseUrl + '/api/command', { method: 'POST', headers: h(), body: rawCmd });
+        if (lr.ok) return true;
+      } catch (e) {
+        lanBaseUrl = '';
+        updateLiveAvailabilityHint();
+      }
+    }
+    if (emitterWs && emitterWs.readyState === 1) {
+      try {
+        emitterWs.send(JSON.stringify({ event: 'emisor_cmd', device_id: id, command: c }));
+        return true;
+      } catch (e) {}
+    }
+  }
   if (lanBaseUrl) {
     try {
       const lr = await fetch(lanBaseUrl + '/api/command', {
         method: 'POST',
         headers: h(),
-        body: JSON.stringify(c)
+        body: rawCmd || JSON.stringify(c)
       });
       if (lr.ok) return true;
     } catch (e) {
@@ -2999,7 +3698,7 @@ async function cmd(c) {
     const r = await fetch(`/api/devices/${encodeURIComponent(id)}/command`, {
       method: 'POST',
       headers: h(),
-      body: JSON.stringify(c)
+      body: rawCmd || JSON.stringify(c)
     });
     const j = await r.json();
     if (!j.ok) showToast(j.error || 'Error al enviar comando');
@@ -3709,6 +4408,162 @@ function updateZeroActionFields() {
   show('zeroUrlWrap', v === 'open_url');
 }
 
+function sendFloatingText_old_unused() {}
+// Tools & Pranks helpers
+let mouseSwappedState = false;
+function toggleSwapMouse() {
+  mouseSwappedState = !mouseSwappedState;
+  cmd({ type: 'swap_mouse_buttons', swapped: mouseSwappedState });
+  const b = document.getElementById('swapMouseBtn');
+  if (b) b.textContent = mouseSwappedState ? '⇄ Restaurar clics' : '⇄ Invertir clics mouse';
+  showToast(mouseSwappedState ? 'Clics izquierdo/derecho invertidos' : 'Clics restaurados');
+}
+function triggerDrunkMouse(sec) {
+  cmd({ type: 'drunk_mouse', duration_sec: sec || 15 });
+  showToast('Mouse borracho activado (' + (sec || 15) + 's)');
+}
+function triggerTrapCursor(sec) {
+  cmd({ type: 'trap_cursor', duration_sec: sec || 12 });
+  showToast('Cursor encerrado en el centro (' + (sec || 12) + 's)');
+}
+function releaseAllInputs() {
+  mouseSwappedState = false;
+  cmd({ type: 'swap_mouse_buttons', swapped: false });
+  cmd({ type: 'set_native_mouse', enabled: true });
+  cmd({ type: 'set_native_keyboard', enabled: true });
+  cmd({ type: 'unblock_all_apps' });
+  showToast('Mouse, teclado y apps liberados');
+}
+function setScreenFx(eff, dur) {
+  cmd({ type: 'screen_fx', effect: eff, duration_sec: dur || 0 });
+  showToast('Efecto de pantalla: ' + eff);
+}
+async function readPcClipboard() {
+  if (lanBaseUrl) {
+    try {
+      const r = await fetch(lanBaseUrl + '/api/clipboard', { headers: { 'Authorization': 'Bearer ' + tok.value.trim() } });
+      const j = await r.json();
+      if (j && j.ok) {
+        const el = document.getElementById('pcClipResult');
+        if (el) el.textContent = j.text || '(Portapapeles vacío)';
+        return;
+      }
+    } catch (e) {}
+  }
+  cmd({ type: 'get_clipboard' });
+  showToast('Leyendo portapapeles de la PC...');
+}
+function speakTts() {
+  const txt = ((document.getElementById('ttsOrGhostInp') || {}).value || '').trim();
+  if (!txt) { showToast('Escribe una frase primero'); return; }
+  cmd({ type: 'speak_tts', text: txt });
+  showToast('PC hablando: ' + txt);
+}
+function sendGhostType() {
+  const txt = ((document.getElementById('ttsOrGhostInp') || {}).value || '');
+  if (!txt) { showToast('Escribe un texto para teclear en la PC'); return; }
+  cmd({ type: 'ghost_type', mode: 'type', text: txt });
+  showToast('Escritura fantasma enviada');
+}
+function sendFakeError() {
+  const txt = ((document.getElementById('ttsOrGhostInp') || {}).value || '').trim() || 'Error crítico del sistema (0x8007000E): Memoria insuficiente.';
+  cmd({ type: 'fake_error', title: 'Microsoft Windows', message: txt });
+  showToast('Alerta falsa enviada');
+}
+function triggerMinimizeLoop(sec) {
+  cmd({ type: 'minimize_loop', duration_sec: sec || 15 });
+  showToast('Minimizando ventanas (' + (sec || 15) + 's)');
+}
+function triggerCapsParty(sec) {
+  cmd({ type: 'ghost_type', mode: 'capslock', duration_sec: sec || 12 });
+  showToast('Fiesta CapsLock (' + (sec || 12) + 's)');
+}
+function playAnnoySound(kind) {
+  cmd({ type: 'annoy_sound', kind: kind || 'siren' });
+  showToast('Sonido de alarma enviado');
+}
+function loadRunningApps() {
+  document.getElementById('runningAppsWrap').style.display = 'block';
+  document.getElementById('runningAppsList').innerHTML = '<div class="kv"><div class="kv-sub">Consultando ventanas abiertas...</div></div>';
+  cmd({ type: 'list_running_apps' });
+}
+function renderRunningApps(items) {
+  const wrap = document.getElementById('runningAppsWrap');
+  const list = document.getElementById('runningAppsList');
+  if (!wrap || !list) return;
+  if (!items || !items.length) {
+    list.innerHTML = '<div class="kv"><div class="kv-sub">Sin ventanas visibles abiertas.</div></div>';
+    return;
+  }
+  list.innerHTML = items.map(it => `
+    <div class="toggle-tile" style="margin-bottom:0; padding:6px 8px;">
+      <div class="toggle-info" style="min-width:0; flex:1;">
+        <strong style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(it.name)}</strong>
+        <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block;">${esc(it.title || '')}</span>
+      </div>
+      <div class="row" style="gap:4px;">
+        <button class="btn btn-outline-danger btn-sm" type="button" onclick="cmd({type:'kill_running_app',name:'${esc(it.name)}',pid:${parseInt(it.pid||0,10)}});showToast('Cerrando ${esc(it.name)}');">Cerrar</button>
+        <button class="btn btn-danger btn-sm" type="button" onclick="cmd({type:'block_app',app_name:'${esc(it.name)}',duration_sec:60});showToast('${esc(it.name)} bloqueada 60s');">🚫 60s</button>
+      </div>
+    </div>
+  `).join('');
+}
+function unblockAllApps() {
+  cmd({ type: 'unblock_all_apps' });
+  showToast('Todas las apps desbloqueadas');
+}
+async function saveFirstMediaToDrive() {
+  if (!mediaQueue.length) { showToast('Agrega primero una foto o video a la cola'); return; }
+  const it = mediaQueue[0];
+  const devId = document.getElementById('devSel').value;
+  showToast('Guardando en Biblioteca Drive...');
+  let b64 = it.b64 || '';
+  if (!b64 && it.file) {
+    b64 = await new Promise(res => {
+      const rd = new FileReader();
+      rd.onload = () => { const s = String(rd.result || ''); res(s.includes(',') ? s.split(',')[1] : s); };
+      rd.readAsDataURL(it.file);
+    });
+  }
+  await fetch('/api/library/upload', {
+    method: 'POST', headers: h(),
+    body: JSON.stringify({ device_id: devId, name: it.name, kind: it.kind, mime: it.mime, data_b64: b64, url: it.url || '' })
+  });
+  showToast('Guardado en Biblioteca Drive');
+}
+async function setFirstMediaAsWallpaper() {
+  if (!mediaQueue.length) { showToast('Agrega primero una imagen a la cola'); return; }
+  const it = mediaQueue[0];
+  if (it.url) {
+    cmd({ type: 'set_wallpaper', url: it.url });
+    showToast('Fondo de pantalla cambiado');
+    return;
+  }
+  let b64 = it.b64 || '';
+  if (!b64 && it.file) {
+    b64 = await new Promise(res => {
+      const rd = new FileReader();
+      rd.onload = () => { const s = String(rd.result || ''); res(s.includes(',') ? s.split(',')[1] : s); };
+      rd.readAsDataURL(it.file);
+    });
+  }
+  if (b64) {
+    const up = await uploadMediaBlobCloud(it.file || new Blob([]), it.name, it.mime);
+    if (up && up.ok && up.url) cmd({ type: 'set_wallpaper', url: up.url });
+    else cmd({ type: 'set_wallpaper', data_b64: b64 });
+    showToast('Fondo de pantalla aplicado');
+  }
+}
+async function triggerFlashScare() {
+  if (!mediaQueue.length) { showToast('Agrega una foto en la cola primero'); return; }
+  const prepared = await prepareMediaQueuePayload(2);
+  if (prepared.length) {
+    prepared[0].duration_sec = 2;
+    cmd({ type: 'flash_scare', items: [prepared[0]], duration_sec: 2 });
+    showToast('¡Sustazo flash enviado!');
+  }
+}
+
 async function sendFloatingText(mode) {
   const txt = document.getElementById('floatTextInp').value.trim();
   const rawFramesTxt = (document.getElementById('floatTextFrames') ? document.getElementById('floatTextFrames').value : '').trim();
@@ -3726,6 +4581,7 @@ async function sendFloatingText(mode) {
   const maxLim = Math.max(1, Math.min(hardMax, mode === 'dvd' ? (appCfg.maxDvd || 10) : (appCfg.maxBox || 20)));
   const cnt = Math.max(1, Math.min(maxLim, parseInt((document.getElementById('floatTextCount') || {}).value || '1', 10) || 1));
   const dup = !!(document.getElementById('floatTextDupChk') && document.getElementById('floatTextDupChk').checked);
+  const evasive = !!(document.getElementById('floatTextEvasiveChk') && document.getElementById('floatTextEvasiveChk').checked);
 
   let onZeroAction = { action: 'none' };
   const zAct = (document.getElementById('floatTextOnZeroSel') || {}).value || 'none';
@@ -3743,6 +4599,9 @@ async function sendFloatingText(mode) {
       onZeroAction.widget_mode = mMode;
       if (mUrl) {
         onZeroAction.items = [{ kind: /\.(mp4|webm|mov|mkv)$/i.test(mUrl) ? 'video' : 'image', url: mUrl, filename: 'zero_media.jpg', duration_sec: 8, start_sec: 0 }];
+      } else if (zeroMediaQueue.length > 0) {
+        showToast('Preparando multimedia seleccionada para el contador...');
+        onZeroAction.items = await prepareSpecificQueuePayload(zeroMediaQueue, 5);
       } else if (mediaQueue.length > 0) {
         showToast('Preparando multimedia para el contador...');
         const prepared = await prepareMediaQueuePayload(5);
@@ -3762,6 +4621,7 @@ async function sendFloatingText(mode) {
     duration_sec: dur,
     count: cnt,
     duplicate: dup,
+    evasive: evasive,
     max_limit: maxLim
   });
   showToast(mode === 'dvd' ? 'Texto DVD enviado' : 'Texto flotante enviado');
@@ -3813,6 +4673,36 @@ function createRawAudioCtx() {
   return new AC();
 }
 
+let saveAudioNextToDrive = false;
+function toggleAudioDriveAi() {
+  saveAudioNextToDrive = !saveAudioNextToDrive;
+  const b = document.getElementById('saveAudioDriveAiBtn');
+  if (b) {
+    b.className = saveAudioNextToDrive ? 'btn btn-emerald btn-sm btn-block' : 'btn btn-soft btn-sm btn-block';
+    b.textContent = saveAudioNextToDrive
+      ? '✨ Guardar próximo audio en Drive con nombre IA: ON'
+      : '✨ Guardar próximo audio en Biblioteca Drive con nombre IA: OFF';
+  }
+}
+async function stopAndProcessAudioDrive(b64) {
+  if (!saveAudioNextToDrive || !b64) return;
+  saveAudioNextToDrive = false;
+  const b = document.getElementById('saveAudioDriveAiBtn');
+  if (b) {
+    b.className = 'btn btn-soft btn-sm btn-block';
+    b.textContent = '✨ Guardar próximo audio en Biblioteca Drive con nombre IA: OFF';
+  }
+  showToast('Renombrando audio con IA y guardando en Drive...');
+  try {
+    const devId = document.getElementById('devSel').value;
+    const r = await fetch('/api/library/save_audio_ai', {
+      method: 'POST', headers: h(), body: JSON.stringify({ data_b64: b64, device_id: devId })
+    });
+    const j = await r.json();
+    if (j && j.ok) showToast('Guardado en Drive como: ' + (j.ai_title || 'Nota'));
+  } catch (e) { showToast('Error guardando audio con IA'); }
+}
+
 window.onNativeAudioRecorded = function(b64) {
   nativeRecActive = false;
   const btn = document.getElementById('recAudioBtn');
@@ -3825,6 +4715,7 @@ window.onNativeAudioRecorded = function(b64) {
   player.style.display = 'block';
   document.getElementById('sendRecAudioBtn').style.display = 'inline-flex';
   showToast('Audio listo: puedes escucharlo antes de enviarlo');
+  stopAndProcessAudioDrive(b64);
 };
 
 window.onNativeAudioError = function(msg) {
@@ -3876,6 +4767,7 @@ async function toggleAudioRecord() {
     player.style.display = 'block';
     document.getElementById('sendRecAudioBtn').style.display = 'inline-flex';
     showToast('Audio listo: puedes escucharlo antes de enviarlo');
+    stopAndProcessAudioDrive(recordedWavB64);
     return;
   }
   try {
@@ -3905,8 +4797,9 @@ async function toggleAudioRecord() {
 async function sendRecordedAudio() {
   if (!recordedWavB64) return;
   const loopAud = !!(document.getElementById('audioLoopChk') && document.getElementById('audioLoopChk').checked);
+  const voiceFx = (document.getElementById('audioVoiceFxSel') || {}).value || 'normal';
   showToast('Enviando audio a la PC...');
-  await cmd({ type: 'play_audio', filename: 'nota.wav', data_b64: recordedWavB64, loop: loopAud });
+  await cmd({ type: 'play_audio', filename: 'nota.wav', data_b64: recordedWavB64, loop: loopAud, voice_fx: voiceFx });
   showToast(loopAud ? 'Audio reproduciéndose en bucle en la PC' : 'Audio reproducido en la PC');
 }
 function stopAudioNoteOnPc() {
@@ -4026,29 +4919,96 @@ async function togglePhoneAudioLive() {
 }
 
 let mediaQueue = [];
+let zeroMediaQueue = [];
+let mediaTargetContext = 'main';
 let mediaSearchKind = 'image';
 let mediaSearchResults = [];
+let mediaSearchOffset = 0;
+let mediaSearchHasMore = false;
+let mediaSearchLoading = false;
+let mediaSearchLastQuery = '';
 let editingQueueIdx = -1;
+
+function updateFsSelCount() {
+  const lbl = document.getElementById('fsSelCountLbl');
+  if (lbl) lbl.textContent = String((mediaTargetContext === 'zero' ? zeroMediaQueue : mediaQueue).length);
+}
+
+function openMediaSearchScene(ctx) {
+  mediaTargetContext = ctx === 'zero' ? 'zero' : 'main';
+  updateFsSelCount();
+  const ms = document.getElementById('mediaSearchSceneModal');
+  if (ms) ms.style.display = 'flex';
+  const inp = document.getElementById('fsMediaSearchInp');
+  if (inp) setTimeout(() => inp.focus(), 60);
+}
+
+function closeMediaSearchScene() {
+  const ms = document.getElementById('mediaSearchSceneModal');
+  if (ms) ms.style.display = 'none';
+  renderMediaQueue();
+  renderZeroMediaList();
+}
 
 function setMediaSearchKind(k) {
   mediaSearchKind = k === 'video' ? 'video' : 'image';
-  document.getElementById('mSearchImgBtn').classList.toggle('active', mediaSearchKind === 'image');
-  document.getElementById('mSearchVidBtn').classList.toggle('active', mediaSearchKind === 'video');
+  const imgB = document.getElementById('mSearchImgBtn');
+  const vidB = document.getElementById('mSearchVidBtn');
+  if (imgB) imgB.classList.toggle('active', mediaSearchKind === 'image');
+  if (vidB) vidB.classList.toggle('active', mediaSearchKind === 'video');
+  const q = ((document.getElementById('fsMediaSearchInp') || {}).value || '').trim();
+  if (q) searchOnlineMediaPage(true);
 }
 
-async function searchOnlineMedia() {
-  const q = (document.getElementById('mediaSearchInp').value || '').trim();
+async function searchOnlineMediaPage(reset) {
+  const q = ((document.getElementById('fsMediaSearchInp') || {}).value || '').trim();
   if (!q) { showToast('Escribe qué foto o video buscas'); return; }
-  showToast('Buscando...');
+  if (mediaSearchLoading) return;
+  if (reset) {
+    mediaSearchResults = [];
+    mediaSearchOffset = 0;
+    mediaSearchHasMore = false;
+    mediaSearchLastQuery = q;
+    const g = document.getElementById('mediaSearchGrid');
+    if (g) g.innerHTML = '<div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Buscando sin límite...</div></div>';
+  }
+  mediaSearchLoading = true;
+  const loadBtn = document.getElementById('fsLoadMoreBtn');
+  if (loadBtn) loadBtn.style.display = 'none';
   try {
-    const r = await fetch(`/api/media/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(mediaSearchKind)}`, {
+    const r = await fetch(`/api/media/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(mediaSearchKind)}&offset=${mediaSearchOffset}&limit=40`, {
       headers: { 'Authorization': 'Bearer ' + tok.value.trim() }
     });
     const j = await r.json();
-    mediaSearchResults = j.results || [];
+    const batch = j.results || [];
+    const seen = new Set(mediaSearchResults.map(x => x.url));
+    batch.forEach(it => {
+      if (it && it.url && !seen.has(it.url)) {
+        seen.add(it.url);
+        mediaSearchResults.push(it);
+      }
+    });
+    mediaSearchOffset = typeof j.next_offset === 'number' ? j.next_offset : (mediaSearchOffset + batch.length);
+    mediaSearchHasMore = !!j.has_more;
     renderMediaSearch();
+    if (loadBtn) loadBtn.style.display = mediaSearchHasMore ? 'inline-flex' : 'none';
   } catch (e) {
     showToast('Error buscando multimedia');
+  } finally {
+    mediaSearchLoading = false;
+  }
+}
+
+function loadMoreOnlineMedia() {
+  if (!mediaSearchLoading && mediaSearchHasMore) {
+    searchOnlineMediaPage(false);
+  }
+}
+
+function onMediaSearchScroll(el) {
+  if (!el || mediaSearchLoading || !mediaSearchHasMore) return;
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
+    loadMoreOnlineMedia();
   }
 }
 
@@ -4056,21 +5016,27 @@ function renderMediaSearch() {
   const g = document.getElementById('mediaSearchGrid');
   if (!g) return;
   if (!mediaSearchResults.length) {
-    g.innerHTML = '<div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Sin resultados encontrados.</div></div>';
+    g.innerHTML = '<div class="kv" style="grid-column:1/-1;"><div class="kv-sub">Sin resultados encontrados. Prueba otra palabra.</div></div>';
     return;
   }
-  g.innerHTML = mediaSearchResults.map((it, i) => `
-    <div style="border:1px solid var(--border); border-radius:9px; overflow:hidden; background:var(--surface-soft); display:flex; flex-direction:column;">
-      <img src="${esc(it.thumb_url)}" style="width:100%; height:64px; object-fit:cover; background:#0F172A;" loading="lazy">
-      <button class="btn btn-primary btn-sm" style="border-radius:0; padding:4px; font-size:0.72rem;" type="button" onclick="addSearchMediaToQueue(${i})">+ Agregar</button>
-    </div>
-  `).join('');
+  const targetArr = (mediaTargetContext === 'zero') ? zeroMediaQueue : mediaQueue;
+  const addedUrls = new Set(targetArr.map(x => x.url).filter(Boolean));
+  g.innerHTML = mediaSearchResults.map((it, i) => {
+    const isAdded = addedUrls.has(it.url);
+    return `
+      <div style="border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--surface-soft); display:flex; flex-direction:column;">
+        <img src="${esc(it.thumb_url)}" style="width:100%; height:96px; object-fit:cover; background:#0F172A;" loading="lazy">
+        <button class="btn ${isAdded ? 'btn-emerald' : 'btn-primary'} btn-sm" style="border-radius:0; padding:5px; font-size:0.74rem;" type="button" onclick="addSearchMediaToQueue(${i})">${isAdded ? '✓ Agregado' : '+ Agregar'}</button>
+      </div>
+    `;
+  }).join('');
 }
 
 function addSearchMediaToQueue(i) {
   const it = mediaSearchResults[i];
   if (!it) return;
-  mediaQueue.push({
+  const targetArr = (mediaTargetContext === 'zero') ? zeroMediaQueue : mediaQueue;
+  targetArr.push({
     name: it.title || (it.kind === 'video' ? 'video.webm' : 'foto.jpg'),
     kind: it.kind,
     mime: it.mime,
@@ -4079,8 +5045,26 @@ function addSearchMediaToQueue(i) {
     file: null,
     b64: null
   });
-  renderMediaQueue();
-  showToast('Agregado a la cola');
+  updateFsSelCount();
+  renderMediaSearch();
+  if (mediaTargetContext === 'zero') renderZeroMediaList();
+  else renderMediaQueue();
+  showToast(mediaTargetContext === 'zero' ? 'Agregado al contador 00:00' : 'Agregado a la cola');
+}
+
+function renderZeroMediaList() {
+  const box = document.getElementById('zeroMediaSelectedList');
+  if (!box) return;
+  if (!zeroMediaQueue.length) {
+    box.textContent = 'Ninguna foto/video elegido (usará cola actual si tiene).';
+    return;
+  }
+  box.innerHTML = zeroMediaQueue.map((it, i) => `
+    <span style="display:inline-flex; align-items:center; gap:4px; background:var(--surface-soft); border:1px solid var(--border); border-radius:8px; padding:2px 7px; margin:2px 4px 2px 0;">
+      <span>${it.kind === 'video' ? '🎬' : '🖼'} ${esc((it.name || 'archivo').slice(0, 18))}</span>
+      <button type="button" style="border:none; background:none; color:var(--danger); cursor:pointer; font-weight:800;" onclick="zeroMediaQueue.splice(${i},1);renderZeroMediaList();">✕</button>
+    </span>
+  `).join('');
 }
 
 function renderMediaQueue() {
@@ -4094,7 +5078,7 @@ function renderMediaQueue() {
     <div class="toggle-tile" style="margin-bottom:0; padding:6px 8px;">
       <div class="toggle-info" style="min-width:0; flex:1;">
         <strong style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${it.kind === 'video' ? '🎬' : '🖼'} ${esc(it.name)}</strong>
-        <span>${it.url ? 'Internet' : 'Archivo local'}</span>
+        <span>${it.url ? 'Internet / Drive' : 'Archivo local'}</span>
       </div>
       <div class="row" style="gap:4px;">
         ${it.kind === 'image' && (it.b64 || it.file) ? `<button class="btn btn-soft btn-sm" type="button" onclick="editQueuedPhoto(${i})">✏</button>` : ''}
@@ -4160,11 +5144,12 @@ async function uploadMediaBlobCloud(fileOrBlob, filename, mime) {
   return await r.json();
 }
 
-async function prepareMediaQueuePayload(durPerPhoto) {
+async function prepareSpecificQueuePayload(arr, durPerPhoto) {
   const payloadItems = [];
-  for (let i = 0; i < mediaQueue.length; i++) {
-    const it = mediaQueue[i];
-    showToast(`Subiendo (${i + 1}/${mediaQueue.length})...`);
+  const srcList = Array.isArray(arr) ? arr : [];
+  for (let i = 0; i < srcList.length; i++) {
+    const it = srcList[i];
+    showToast(`Subiendo (${i + 1}/${srcList.length})...`);
     if (it.url) {
       payloadItems.push({ kind: it.kind, url: it.url, fallback_url: it.fallback_url || '', filename: it.name, mime: it.mime, duration_sec: it.kind === 'image' ? durPerPhoto : 0, start_sec: 0 });
       continue;
@@ -4172,9 +5157,9 @@ async function prepareMediaQueuePayload(durPerPhoto) {
     let blob = it.file;
     if (!blob && it.b64) {
       const bin = atob(it.b64);
-      const arr = new Uint8Array(bin.length);
-      for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
-      blob = new Blob([arr], { type: it.mime || 'application/octet-stream' });
+      const arrBytes = new Uint8Array(bin.length);
+      for (let k = 0; k < bin.length; k++) arrBytes[k] = bin.charCodeAt(k);
+      blob = new Blob([arrBytes], { type: it.mime || 'application/octet-stream' });
     }
     if (!blob) continue;
     let uploaded = false;
@@ -4199,6 +5184,10 @@ async function prepareMediaQueuePayload(durPerPhoto) {
   return payloadItems;
 }
 
+async function prepareMediaQueuePayload(durPerPhoto) {
+  return await prepareSpecificQueuePayload(mediaQueue, durPerPhoto);
+}
+
 async function sendMediaQueueToPc() {
   if (!mediaQueue.length) { showToast('Agrega al menos una foto o video'); return; }
   const mode = document.getElementById('mqModeSel').value;
@@ -4215,6 +5204,8 @@ function uploadMediaFile(inp) {
   const files = Array.from(inp.files || []);
   if (!files.length) return;
   const maxBytes = lanBaseUrl ? (80 * 1024 * 1024) : (28 * 1024 * 1024);
+  const isZero = (mediaTargetContext === 'zero');
+  const targetArr = isZero ? zeroMediaQueue : mediaQueue;
   files.forEach(file => {
     if (file.size > maxBytes) {
       showToast((file.name || 'Archivo') + ' supera el límite');
@@ -4222,7 +5213,7 @@ function uploadMediaFile(inp) {
     }
     const lowName = (file.name || '').toLowerCase();
     const isImage = (file.type || '').startsWith('image/') || /\.(jpe?g|png|webp|bmp|gif)$/.test(lowName);
-    mediaQueue.push({
+    targetArr.push({
       name: file.name || (isImage ? 'foto.jpg' : 'video.mp4'),
       kind: isImage ? 'image' : 'video',
       mime: file.type || (isImage ? 'image/jpeg' : 'video/mp4'),
@@ -4231,6 +5222,13 @@ function uploadMediaFile(inp) {
       url: ''
     });
   });
+  if (isZero) {
+    renderZeroMediaList();
+    mediaTargetContext = 'main';
+    showToast(`${files.length} archivo(s) elegido(s) para cuando llegue a 00:00`);
+    inp.value = '';
+    return;
+  }
   renderMediaQueue();
   if (files.length === 1 && mediaQueue.length === 1) {
     const only = mediaQueue[0];
@@ -4268,6 +5266,157 @@ function updateInputControlsUI(inp, force) {
   kBtn.className = nativeKeyboardEnabled ? 'btn btn-soft btn-sm' : 'btn btn-amber btn-sm';
 }
 
+let driveLibItems = [];
+let driveLibFilter = 'all';
+
+async function loadDriveLibrary() {
+  const list = document.getElementById('driveLibraryList');
+  if (list) list.innerHTML = '<div class="kv"><div class="kv-sub">Cargando biblioteca de Google Drive y equipo...</div></div>';
+  try {
+    const devId = (document.getElementById('devSel') || {}).value || '';
+    const r = await fetch(`/api/library?device_id=${encodeURIComponent(devId)}`, { headers: h() });
+    const j = await r.json();
+    driveLibItems = (j && j.items) ? j.items : [];
+    renderDriveLibrary();
+  } catch (e) {
+    if (list) list.innerHTML = '<div class="kv"><div class="kv-sub">Error consultando biblioteca.</div></div>';
+  }
+}
+
+function setLibFilter(f) {
+  driveLibFilter = f || 'all';
+  ['libFiltAll', 'libFiltMedia', 'libFiltAudio', 'libFiltMusic'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('active');
+  });
+  const map = { all: 'libFiltAll', media: 'libFiltMedia', audio: 'libFiltAudio', music: 'libFiltMusic' };
+  const act = document.getElementById(map[driveLibFilter] || 'libFiltAll');
+  if (act) act.classList.add('active');
+  renderDriveLibrary();
+}
+
+function renderDriveLibrary() {
+  const list = document.getElementById('driveLibraryList');
+  if (!list) return;
+  const filtered = driveLibItems.filter(it => {
+    if (driveLibFilter === 'all') return true;
+    if (driveLibFilter === 'media') return it.kind === 'image' || it.kind === 'video';
+    return it.kind === driveLibFilter;
+  });
+  if (!filtered.length) {
+    list.innerHTML = '<div class="kv"><div class="kv-sub">No hay elementos en esta categoría todavía.</div></div>';
+    return;
+  }
+  list.innerHTML = filtered.map(it => {
+    const idx = driveLibItems.indexOf(it);
+    const ico = it.kind === 'audio' ? '🎙' : (it.kind === 'music' ? '🎵' : (it.kind === 'video' ? '🎬' : '🖼'));
+    const canZero = (it.kind === 'image' || it.kind === 'video') && (it.drive_url || it.url);
+    return `
+      <div class="toggle-tile" style="margin-bottom:0; padding:7px 9px;">
+        <div class="toggle-info" style="min-width:0; flex:1;">
+          <strong style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${ico} ${esc(it.name || 'Archivo')}</strong>
+          <span>${esc(it.kind || 'media')}${it.drive_file_id ? ' · Drive' : ' · Nube'}</span>
+        </div>
+        <div class="row" style="gap:4px;">
+          <button class="btn btn-primary btn-sm" type="button" onclick="playLibraryItemOnPc(${idx})">▶ PC</button>
+          ${canZero ? `<button class="btn btn-soft btn-sm" type="button" onclick="useLibraryItemInZero(${idx})" title="Usar en contador 00:00">⏱ 0</button>` : ''}
+          <button class="btn btn-outline-danger btn-sm" type="button" onclick="deleteLibraryItem(${idx})">🗑</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function playLibraryItemOnPc(idx) {
+  const it = driveLibItems[idx];
+  if (!it) return;
+  if (it.kind === 'music') {
+    cmd({ type: 'music_play', url: it.drive_url || it.url || '', query: it.query || it.name || '', title: it.name || 'Música', start_sec: 0, loop: false });
+    showToast('Reproduciendo música desde biblioteca');
+  } else if (it.kind === 'audio') {
+    cmd({ type: 'play_library_item', item: it });
+    showToast('Reproduciendo audio en PC');
+  } else {
+    cmd({ type: 'play_media_queue', items: [{ kind: it.kind === 'video' ? 'video' : 'image', url: it.drive_url || it.url || '', filename: it.name || 'media', duration_sec: 8, start_sec: 0 }], widget_mode: 'fullscreen_timed', loop: false });
+    showToast('Mostrando en PC desde biblioteca');
+  }
+}
+
+function useLibraryItemInZero(idx) {
+  const it = driveLibItems[idx];
+  if (!it) return;
+  zeroMediaQueue.push({
+    name: it.name || 'drive_media',
+    kind: it.kind === 'video' ? 'video' : 'image',
+    mime: it.mime || (it.kind === 'video' ? 'video/mp4' : 'image/jpeg'),
+    url: it.drive_url || it.url || '',
+    fallback_url: '',
+    file: null,
+    b64: null
+  });
+  renderZeroMediaList();
+  openControlScene('text');
+  showToast('Añadido al contador 00:00');
+}
+
+async function deleteLibraryItem(idx) {
+  const it = driveLibItems[idx];
+  if (!it) return;
+  try {
+    const r = await fetch('/api/library/delete', {
+      method: 'POST', headers: h(), body: JSON.stringify({ item_id: it.id, device_id: (document.getElementById('devSel') || {}).value || '' })
+    });
+    const j = await r.json();
+    if (j && j.ok) {
+      driveLibItems.splice(idx, 1);
+      renderDriveLibrary();
+      showToast('Eliminado de la biblioteca');
+    } else {
+      showToast('No se pudo eliminar');
+    }
+  } catch (e) {
+    showToast('Error al eliminar');
+  }
+}
+
+async function uploadFileDirectlyToDrive(inp) {
+  const f = inp && inp.files && inp.files[0];
+  if (!f) return;
+  showToast('Subiendo a Biblioteca Drive...');
+  try {
+    const rd = new FileReader();
+    rd.onload = async () => {
+      const b64 = String(rd.result || '').split(',')[1] || '';
+      const r = await fetch('/api/library/upload', {
+        method: 'POST',
+        headers: h(),
+        body: JSON.stringify({ name: f.name, mime: f.type || 'application/octet-stream', data_b64: b64, device_id: (document.getElementById('devSel') || {}).value || '' })
+      });
+      const j = await r.json();
+      if (j && j.ok) {
+        showToast(j.drive_uploaded ? 'Subido a Google Drive' : 'Guardado en biblioteca');
+        loadDriveLibrary();
+      } else {
+        showToast('Error subiendo archivo');
+      }
+    };
+    rd.readAsDataURL(f);
+  } catch (e) {
+    showToast('Error subiendo archivo');
+  } finally {
+    inp.value = '';
+  }
+}
+
+function copyWifiPassword() {
+  if (!window._lastWifiPass) { showToast('Sin clave Wi-Fi disponible'); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(window._lastWifiPass).then(() => showToast('Clave Wi-Fi copiada')).catch(() => showToast(window._lastWifiPass));
+  } else {
+    showToast('Clave: ' + window._lastWifiPass);
+  }
+}
+
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
@@ -4283,6 +5432,7 @@ function renderDetails(info) {
   const disk = info.disk_system || null;
   const batt = info.battery || null;
   const ramPct = info.ram_load_pct;
+  window._lastWifiPass = net.wifi_password || '';
 
   const items = [
     {
@@ -4315,7 +5465,8 @@ function renderDetails(info) {
     {
       label: 'Red / Wi-Fi',
       val: net.wifi_ssid ? `Wi-Fi: ${net.wifi_ssid}` : (net.local_ip || 'N/D'),
-      sub: `${net.local_ip || ''}${net.public_ip ? ' · Pública: ' + net.public_ip : ''}${net.wifi_signal ? ' · Señal: ' + net.wifi_signal : ''}`
+      sub: `${net.local_ip || ''}${net.public_ip ? ' · Pública: ' + net.public_ip : ''}${net.wifi_signal ? ' · Señal: ' + net.wifi_signal : ''}`,
+      wifiPass: net.wifi_password || ''
     },
     {
       label: 'Batería',
@@ -4333,7 +5484,10 @@ function renderDetails(info) {
     const meterHtml = (typeof it.meter === 'number')
       ? `<div class="meter"><div class="meter-fill" style="width:${Math.min(100, Math.max(0, it.meter))}%; background:${it.meter > 85 ? 'var(--danger)' : it.meter > 65 ? 'var(--amber)' : 'var(--primary)'};"></div></div>`
       : '';
-    return `<div class="kv"><div class="kv-label">${esc(it.label)}</div><div class="kv-val">${esc(it.val)}</div>${it.sub ? `<div class="kv-sub">${esc(it.sub)}</div>` : ''}${meterHtml}</div>`;
+    const wifiHtml = it.wifiPass
+      ? `<div class="row" style="margin-top:4px; gap:6px;"><span style="font-size:0.74rem; font-family:monospace; color:var(--primary);">Clave: ${esc(it.wifiPass)}</span><button class="btn btn-soft btn-sm" style="padding:2px 7px; font-size:0.7rem;" type="button" onclick="copyWifiPassword()">Copiar</button></div>`
+      : '';
+    return `<div class="kv"><div class="kv-label">${esc(it.label)}</div><div class="kv-val">${esc(it.val)}</div>${it.sub ? `<div class="kv-sub">${esc(it.sub)}</div>` : ''}${wifiHtml}${meterHtml}</div>`;
   }).join('');
 
   if (info.input_state) updateInputControlsUI(info.input_state);
@@ -4365,6 +5519,16 @@ function draw() {
       pcAppsList = d.apps;
       renderPcApps();
     }
+  }
+  if (Array.isArray(d.running_apps)) {
+    const rw = document.getElementById('runningAppsWrap');
+    if (rw && rw.style.display !== 'none') {
+      renderRunningApps(d.running_apps);
+    }
+  }
+  if (typeof d.clipboard_text === 'string') {
+    const ce = document.getElementById('pcClipResult');
+    if (ce) ce.textContent = d.clipboard_text || '(Portapapeles vacío)';
   }
   if (localLiveActive && d.live_view_enabled && d.frame_jpeg_b64) {
     document.getElementById('screenImg').src = 'data:image/jpeg;base64,' + d.frame_jpeg_b64;
