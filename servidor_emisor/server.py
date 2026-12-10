@@ -966,7 +966,9 @@ UI_HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     --bg: #FFFCE8;
-    --bg-grad: radial-gradient(circle at top right, #FFF9D6 0%, #FFFCE8 52%, #FFFDF2 100%);
+    --theme-glow-light: #FFF9D6;
+    --theme-glow-dark: #172554;
+    --bg-grad: radial-gradient(circle at top right, var(--theme-glow-light) 0%, #FFFCE8 54%, #FFFDF2 100%);
     --topbar-bg: rgba(255, 252, 232, 0.88);
     --surface: #FFFFFF;
     --surface-soft: #FAF8EE;
@@ -979,6 +981,7 @@ UI_HTML = r"""<!DOCTYPE html>
     --primary: #2563EB;
     --primary-hover: #1D4ED8;
     --primary-soft: #EFF6FF;
+    --primary-ring: rgba(37, 99, 235, 0.22);
     --emerald: #059669;
     --emerald-hover: #047857;
     --emerald-soft: #ECFDF5;
@@ -998,7 +1001,7 @@ UI_HTML = r"""<!DOCTYPE html>
   }
   html[data-theme="dark"] {
     --bg: #0B1120;
-    --bg-grad: radial-gradient(circle at top right, #172554 0%, #0B1120 48%, #070B14 100%);
+    --bg-grad: radial-gradient(circle at top right, var(--theme-glow-dark) 0%, #0B1120 50%, #070B14 100%);
     --topbar-bg: rgba(11, 17, 32, 0.88);
     --surface: #151F32;
     --surface-soft: #1E293B;
@@ -1011,6 +1014,7 @@ UI_HTML = r"""<!DOCTYPE html>
     --primary: #3B82F6;
     --primary-hover: #2563EB;
     --primary-soft: rgba(59, 130, 246, 0.16);
+    --primary-ring: rgba(59, 130, 246, 0.28);
     --emerald: #10B981;
     --emerald-hover: #059669;
     --emerald-soft: rgba(16, 185, 129, 0.16);
@@ -1019,6 +1023,38 @@ UI_HTML = r"""<!DOCTYPE html>
     --danger-soft: rgba(239, 68, 68, 0.16);
     --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.35);
     --shadow-md: 0 14px 34px rgba(0, 0, 0, 0.45);
+  }
+  input[type="range"], input[type="checkbox"] {
+    accent-color: var(--primary);
+  }
+  .theme-swatch {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 2px solid var(--surface);
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.22);
+    cursor: pointer;
+    padding: 0;
+    transition: transform .12s ease, box-shadow .12s ease;
+    flex-shrink: 0;
+  }
+  .theme-swatch:hover { transform: scale(1.08); }
+  .theme-swatch.active {
+    box-shadow: 0 0 0 2.5px var(--ink);
+    transform: scale(1.1);
+  }
+  #themeColorPopover {
+    display: none;
+    position: fixed;
+    top: 64px;
+    right: 16px;
+    z-index: 9500;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-md);
+    padding: 12px 14px;
+    width: 265px;
   }
 
   * { box-sizing: border-box; }
@@ -1065,11 +1101,11 @@ UI_HTML = r"""<!DOCTYPE html>
     width: 38px;
     height: 38px;
     border-radius: 11px;
-    background: linear-gradient(135deg, #2563EB 0%, #1E40AF 100%);
+    background: linear-gradient(135deg, var(--primary) 0%, var(--primary-hover) 100%);
     color: #FFFFFF;
     display: grid;
     place-items: center;
-    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+    box-shadow: 0 4px 12px var(--primary-ring);
     flex-shrink: 0;
   }
   .brand-title {
@@ -1107,7 +1143,7 @@ UI_HTML = r"""<!DOCTYPE html>
   }
   .field-inline:focus-within {
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+    box-shadow: 0 0 0 3px var(--primary-ring);
   }
   .field-inline label {
     font-size: 0.74rem;
@@ -1301,7 +1337,7 @@ UI_HTML = r"""<!DOCTYPE html>
   }
   .input:focus {
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+    box-shadow: 0 0 0 3px var(--primary-ring);
   }
 
   .row {
@@ -1472,8 +1508,8 @@ UI_HTML = r"""<!DOCTYPE html>
     width: 22px;
     height: 22px;
     border-radius: 50%;
-    border: 2px solid #60A5FA;
-    background: rgba(59, 130, 246, 0.28);
+    border: 2px solid var(--primary);
+    background: var(--primary-ring);
     transform: translate(-50%, -50%) scale(0.5);
     pointer-events: none;
     animation: rippleOut 0.45s ease-out forwards;
@@ -1845,6 +1881,7 @@ UI_HTML = r"""<!DOCTYPE html>
         <span class="dot"></span>
         <span>Esperando conexión...</span>
       </div>
+      <button id="paletteBtn" class="icon-btn" type="button" onclick="toggleThemeColorPopover(event)" title="Cambiar color del tema" aria-label="Color del tema" style="width:40px; height:40px; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-sm); font-size:1.05rem;">🎨</button>
       <button id="themeBtn" class="icon-btn" type="button" onclick="toggleThemeMode()" title="Cambiar modo claro/oscuro" aria-label="Modo claro u oscuro" style="width:40px; height:40px; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-sm); font-size:1.05rem;">🌙</button>
       <button class="icon-btn" type="button" onclick="openSettingsModal()" title="Configuración, Token, Energía y Notificaciones" aria-label="Configuración" style="width:40px; height:40px; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius-sm); box-shadow:var(--shadow-sm);">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -1852,6 +1889,30 @@ UI_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 </header>
+
+<div id="themeColorPopover" onclick="event.stopPropagation()">
+  <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+    <strong style="font-size:0.82rem;">🎨 Color del tema</strong>
+    <span style="font-size:0.7rem; color:var(--muted);">Claro y Oscuro</span>
+  </div>
+  <div class="row" style="gap:7px; margin-bottom:10px; justify-content:space-between;">
+    <button type="button" class="theme-swatch" data-accent="#2563EB" style="background:#2563EB;" title="Azul" onclick="applyAccentColor('#2563EB', true)"></button>
+    <button type="button" class="theme-swatch" data-accent="#7C3AED" style="background:#7C3AED;" title="Violeta" onclick="applyAccentColor('#7C3AED', true)"></button>
+    <button type="button" class="theme-swatch" data-accent="#DB2777" style="background:#DB2777;" title="Rosa" onclick="applyAccentColor('#DB2777', true)"></button>
+    <button type="button" class="theme-swatch" data-accent="#E11D48" style="background:#E11D48;" title="Carmesí" onclick="applyAccentColor('#E11D48', true)"></button>
+    <button type="button" class="theme-swatch" data-accent="#EA580C" style="background:#EA580C;" title="Naranja" onclick="applyAccentColor('#EA580C', true)"></button>
+    <button type="button" class="theme-swatch" data-accent="#059669" style="background:#059669;" title="Esmeralda" onclick="applyAccentColor('#059669', true)"></button>
+    <button type="button" class="theme-swatch" data-accent="#0891B2" style="background:#0891B2;" title="Turquesa" onclick="applyAccentColor('#0891B2', true)"></button>
+    <button type="button" class="theme-swatch" data-accent="#CA8A04" style="background:#CA8A04;" title="Dorado" onclick="applyAccentColor('#CA8A04', true)"></button>
+  </div>
+  <div class="row" style="justify-content:space-between;">
+    <label style="display:flex; align-items:center; gap:7px; font-size:0.78rem; font-weight:600; color:var(--ink-2); cursor:pointer;">
+      <input type="color" id="topCustomAccentInp" value="#2563EB" oninput="applyAccentColor(this.value, true)" style="width:30px; height:28px; padding:0; border:none; background:none; cursor:pointer;">
+      <span>Color libre</span>
+    </label>
+    <button class="btn btn-soft btn-sm" type="button" style="padding:4px 9px; font-size:0.74rem;" onclick="applyAccentColor('#2563EB', true)">Original</button>
+  </div>
+</div>
 
 <main class="container">
   <!-- LEFT COLUMN: LIVE SCREEN & SYSTEM DETAILS -->
@@ -2569,7 +2630,31 @@ UI_HTML = r"""<!DOCTYPE html>
       <button class="btn btn-soft btn-sm" type="button" onclick="closeSettingsModal()">Cerrar</button>
     </div>
 
-    <div class="section-label" style="margin-top:0;">Conexión LAN sin internet y Equipos guardados</div>
+    <div class="section-label" style="margin-top:0;">Apariencia y Color del tema (Claro y Oscuro)</div>
+    <div class="kv" style="margin-bottom:10px;">
+      <div class="row" style="gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+        <button type="button" class="theme-swatch" data-accent="#2563EB" style="background:#2563EB;" title="Azul" onclick="applyAccentColor('#2563EB', true)"></button>
+        <button type="button" class="theme-swatch" data-accent="#7C3AED" style="background:#7C3AED;" title="Violeta" onclick="applyAccentColor('#7C3AED', true)"></button>
+        <button type="button" class="theme-swatch" data-accent="#DB2777" style="background:#DB2777;" title="Rosa" onclick="applyAccentColor('#DB2777', true)"></button>
+        <button type="button" class="theme-swatch" data-accent="#E11D48" style="background:#E11D48;" title="Carmesí" onclick="applyAccentColor('#E11D48', true)"></button>
+        <button type="button" class="theme-swatch" data-accent="#EA580C" style="background:#EA580C;" title="Naranja" onclick="applyAccentColor('#EA580C', true)"></button>
+        <button type="button" class="theme-swatch" data-accent="#059669" style="background:#059669;" title="Esmeralda" onclick="applyAccentColor('#059669', true)"></button>
+        <button type="button" class="theme-swatch" data-accent="#0891B2" style="background:#0891B2;" title="Turquesa" onclick="applyAccentColor('#0891B2', true)"></button>
+        <button type="button" class="theme-swatch" data-accent="#CA8A04" style="background:#CA8A04;" title="Dorado" onclick="applyAccentColor('#CA8A04', true)"></button>
+      </div>
+      <div class="row" style="justify-content:space-between;">
+        <label style="display:flex; align-items:center; gap:8px; font-size:0.8rem; font-weight:600; color:var(--ink-2); cursor:pointer;">
+          <input type="color" id="cfgCustomAccentInp" value="#2563EB" oninput="applyAccentColor(this.value, true)" style="width:34px; height:30px; padding:0; border:none; background:none; cursor:pointer;">
+          <span>Elegir cualquier color</span>
+        </label>
+        <div class="row" style="gap:6px;">
+          <button class="btn btn-soft btn-sm" type="button" onclick="toggleThemeMode()">Claro / Oscuro</button>
+          <button class="btn btn-soft btn-sm" type="button" onclick="applyAccentColor('#2563EB', true)">Restablecer</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="section-label">Conexión LAN sin internet y Equipos guardados</div>
     <div class="row" style="margin-bottom:8px;">
       <input class="input" type="text" id="manualLanIp" style="flex:1;" placeholder="IP LAN de la PC (ej: 192.168.1.50)">
       <button class="btn btn-primary btn-sm" type="button" onclick="connectManualLanIp()">Conectar IP</button>
@@ -2753,7 +2838,7 @@ function drawAudioWave(level) {
     const h = Math.max(4, waveBars[i] * (cv.height - 8));
     const x = i * bw + 2;
     const y = (cv.height - h) / 2;
-    ctx.fillStyle = '#38BDF8';
+    ctx.fillStyle = window._themeWaveColor || '#38BDF8';
     ctx.fillRect(x, y, Math.max(2, bw - 4), h);
   }
 }
@@ -2827,6 +2912,89 @@ let lastSeenLogLine = '';
 let savedPcs = [];
 try { savedPcs = JSON.parse(localStorage.getItem('emisor_saved_pcs') || '[]') || []; } catch (e) { savedPcs = []; }
 
+let currentAccentColor = localStorage.getItem('emisor_accent_color') || '#2563EB';
+
+function normalizeHexColor(hex) {
+  const s = String(hex || '').trim();
+  if (/^#[0-9A-Fa-f]{6}$/.test(s)) return s.toUpperCase();
+  if (/^#[0-9A-Fa-f]{3}$/.test(s)) {
+    return ('#' + s[1] + s[1] + s[2] + s[2] + s[3] + s[3]).toUpperCase();
+  }
+  return '#2563EB';
+}
+
+function hexToRgbObj(hex) {
+  const h = normalizeHexColor(hex);
+  return {
+    r: parseInt(h.slice(1, 3), 16),
+    g: parseInt(h.slice(3, 5), 16),
+    b: parseInt(h.slice(5, 7), 16)
+  };
+}
+
+function mixRgbHex(rgb, targetVal, ratio) {
+  const mix = (c) => Math.max(0, Math.min(255, Math.round(c + (targetVal - c) * ratio)));
+  const toH = (n) => n.toString(16).padStart(2, '0').toUpperCase();
+  return '#' + toH(mix(rgb.r)) + toH(mix(rgb.g)) + toH(mix(rgb.b));
+}
+
+function applyAccentColor(hex, save) {
+  const clean = normalizeHexColor(hex);
+  currentAccentColor = clean;
+  if (save) localStorage.setItem('emisor_accent_color', clean);
+
+  const rgb = hexToRgbObj(clean);
+  const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+  const lum = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+  const rootStyle = document.documentElement.style;
+
+  if (dark) {
+    const boost = lum < 0.25 ? 0.30 : 0.12;
+    const primDark = mixRgbHex(rgb, 255, boost);
+    const hoverDark = lum < 0.25 ? mixRgbHex(rgb, 255, 0.16) : clean;
+    rootStyle.setProperty('--primary', primDark);
+    rootStyle.setProperty('--primary-hover', hoverDark);
+    rootStyle.setProperty('--primary-soft', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.20)`);
+    rootStyle.setProperty('--primary-ring', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.32)`);
+  } else {
+    const hoverLight = mixRgbHex(rgb, 0, 0.16);
+    rootStyle.setProperty('--primary', clean);
+    rootStyle.setProperty('--primary-hover', hoverLight);
+    rootStyle.setProperty('--primary-soft', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.11)`);
+    rootStyle.setProperty('--primary-ring', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.22)`);
+  }
+  rootStyle.setProperty('--theme-glow-light', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.13)`);
+  rootStyle.setProperty('--theme-glow-dark', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.28)`);
+
+  window._themeWaveColor = mixRgbHex(rgb, 255, 0.22);
+  drawAudioWave(0.06);
+
+  document.querySelectorAll('.theme-swatch').forEach(btn => {
+    const sw = normalizeHexColor(btn.getAttribute('data-accent') || '');
+    btn.classList.toggle('active', sw === clean);
+  });
+  const topInp = document.getElementById('topCustomAccentInp');
+  if (topInp && topInp.value.toUpperCase() !== clean) topInp.value = clean;
+  const cfgInp = document.getElementById('cfgCustomAccentInp');
+  if (cfgInp && cfgInp.value.toUpperCase() !== clean) cfgInp.value = clean;
+
+  if (window.AndroidTheme && typeof window.AndroidTheme.setAccent === 'function') {
+    try { window.AndroidTheme.setAccent(clean); } catch (e) {}
+  }
+}
+
+function toggleThemeColorPopover(ev) {
+  if (ev) ev.stopPropagation();
+  const pop = document.getElementById('themeColorPopover');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'block') ? 'none' : 'block';
+}
+
+document.addEventListener('click', () => {
+  const pop = document.getElementById('themeColorPopover');
+  if (pop && pop.style.display === 'block') pop.style.display = 'none';
+});
+
 function applyTheme(theme) {
   const dark = theme === 'dark';
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
@@ -2836,6 +3004,7 @@ function applyTheme(theme) {
   if (window.AndroidTheme && typeof window.AndroidTheme.setDark === 'function') {
     try { window.AndroidTheme.setDark(dark); } catch (e) {}
   }
+  applyAccentColor(currentAccentColor, false);
 }
 
 function toggleThemeMode() {
@@ -2986,6 +3155,8 @@ window.resetControlHub = function() {
   openControlScene('');
 };
 window.handleUiBack = function() {
+  const pop = document.getElementById('themeColorPopover');
+  if (pop && pop.style.display === 'block') { pop.style.display = 'none'; return true; }
   const ms = document.getElementById('mediaSearchSceneModal');
   if (ms && ms.style.display === 'flex') { closeMediaSearchScene(); return true; }
   const sm = document.getElementById('settingsModal');
